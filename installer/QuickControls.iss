@@ -3,7 +3,7 @@
 ; Setup also offers "Install for all users" (Program Files, needs administrator rights).
 
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.3.1"
 #endif
 #define Root ".."
 #ifndef ExePath
@@ -15,8 +15,8 @@ AppId={{B8E4F2D1-6C35-4EAB-9A42-0F3D5B2C8E02}
 AppName=Taskbar Quick Controls
 AppVersion={#AppVersion}
 AppVerName=Taskbar Quick Controls {#AppVersion}
-AppPublisher=HxH-3mk
-AppPublisherURL=https://github.com/HxH-3mk/Taskbar-Quick-Controls
+AppPublisher=Sohaib-alk
+AppPublisherURL=https://github.com/Sohaib-alk/Taskbar-Quick-Controls
 DefaultDirName={autopf}\Taskbar Quick Controls
 DisableProgramGroupPage=yes
 DisableDirPage=auto

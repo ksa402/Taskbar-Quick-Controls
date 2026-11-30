@@ -27,16 +27,19 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
 
 ## Usage
 
-1. Download **`QuickControls-Setup-1.0.0.exe`** (recommended installer — adds Start Menu shortcut & uninstaller) or the portable `QuickControls-Portable-Not-Recommended.exe` from [Releases](../../releases) and run it.
+1. Download **`QuickControls-Setup-<version>.exe`** (recommended installer — adds Start Menu shortcut & uninstaller) or the portable `QuickControls-Portable-Not-Recommended.exe` from the [latest release](../../releases/latest) and run it.
 
 > [!NOTE]
 > **Windows SmartScreen Notice:** Because this is a free open-source app without a paid Code Signing certificate, Windows may show *"Windows protected your PC"* on first run. Click **More info** → **Run anyway** to proceed. You can also inspect and build the full source code yourself using `build.bat`.
 2. **Hover** over an icon to see its current percentage, **scroll** with the mouse wheel to adjust, or **left-click** to open the slider popup.
 3. **Right-click** for options:
+   - Separate brightness per monitor
+   - Reorder icons by dragging (locks again after 15 seconds of inactivity)
    - Reset Eye Warmth (`0%`)
    - Language (`English` / `العربية`)
    - Background behind taskbar icons
    - Start with Windows
+   - Check for updates
    - Exit
 
 ## Building from Source
@@ -54,6 +57,10 @@ This produces a standalone `QuickControls.exe`.
 If you find this project useful, you can support its development:
 
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-hxh3mk-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/hxh3mk)
+
+## License
+
+[MIT](LICENSE)
 
 ## Acknowledgments
 
