@@ -46,7 +46,7 @@ Name: "{autoprograms}\Taskbar Quick Controls"; Filename: "{app}\QuickControls.ex
 
 [Run]
 Filename: "{app}\QuickControls.exe"; Description: "Start Taskbar Quick Controls now"; Flags: nowait postinstall skipifsilent
-Filename: "https://buymeacoffee.com/hxh3mk"; Description: "Enjoying Taskbar Quick Controls? Support on Buy Me a Coffee"; Flags: shellexec postinstall unchecked skipifsilent nowait runasoriginaluser
+Filename: "https://buymeacoffee.com/ksa402"; Description: "Enjoying Taskbar Quick Controls? Support on Buy Me a Coffee"; Flags: shellexec postinstall unchecked skipifsilent nowait runasoriginaluser
 
 [UninstallRun]
 Filename: "{app}\QuickControls.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitApp"
