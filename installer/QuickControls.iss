@@ -1,4 +1,4 @@
-; Inno Setup script for Taskbar Quick Controls (https://jrsoftware.org/isinfo.php).
+﻿; Inno Setup script for Taskbar Quick Controls (https://jrsoftware.org/isinfo.php).
 ; Per-user install by default: no administrator rights needed, installs to %LOCALAPPDATA%\Programs.
 ; Setup also offers "Install for all users" (Program Files, needs administrator rights).
 
