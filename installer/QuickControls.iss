@@ -3,7 +3,7 @@
 ; Setup also offers "Install for all users" (Program Files, needs administrator rights).
 
 #ifndef AppVersion
-  #define AppVersion "1.3.1"
+  #define AppVersion "1.3.2"
 #endif
 #define Root ".."
 #ifndef ExePath
@@ -130,9 +130,11 @@ begin
   if CurStep = ssPostInstall then
   begin
     if WizardIsTaskSelected('autostart') then
-      RegWriteStringValue(HKCU, RunKey, 'TaskbarQuickControls', InstalledRunValue())
-    else
-      RemoveOwnAutostart();
+    begin
+      RegWriteStringValue(HKCU, RunKey, 'TaskbarQuickControls', InstalledRunValue());
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'TaskbarQuickControls');
+      RegWriteDWordValue(HKCU, 'Software\TaskbarQuickControls', 'AutostartWanted', 1);
+    end;
   end;
 end;
 
