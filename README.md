@@ -22,6 +22,7 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
   - **Left-click** any icon to open a clean floating slider popup right above it (ideal for laptop touchpads).
 - **Remembers Your Settings**: Persists Volume, Brightness, and Eye Warmth in `HKCU\Software\TaskbarQuickControls`, restores them on startup and after sleep, and enables **Start with Windows** automatically.
 - **Dark Mode & System Theme**: Follows Windows Light/Dark theme (`AppsUseLightTheme` / `SystemUsesLightTheme`), defaulting to Dark Mode.
+- **Choose the Screen**: Show the widget on all screens, or only on one screen you pick from **Show on screen** in the right-click menu. If that screen is unplugged, the widget shows on the main screen until it is plugged back in.
 - **Zero Overlap**: Automatically positions itself cleanly alongside other taskbar widgets without overlapping.
 - **Zero Dependencies**: Single standalone static `.exe`, no .NET or external runtime required.
 
@@ -37,6 +38,7 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
    - Reorder icons by dragging (locks again after 15 seconds of inactivity)
    - Reset Eye Warmth (`0%`)
    - Language (`English` / `العربية`)
+   - Show on screen (all screens or one screen)
    - Background behind taskbar icons
    - Start with Windows
    - Check for updates
