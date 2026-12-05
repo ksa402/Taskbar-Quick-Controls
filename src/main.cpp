@@ -9,6 +9,7 @@
 #include "controls.h"
 #include "updater.h"
 #include "widget.h"
+#include "monitors.h"
 
 namespace {
 
@@ -29,7 +30,8 @@ enum MenuId : UINT {
     ID_WIDGET_BACKGROUND,
     ID_AUTOSTART,
     ID_CHECK_UPDATES,
-    ID_EXIT
+    ID_EXIT,
+    ID_MONITOR_BASE = 200  // 200 = all screens, 201.. = each screen
 };
 
 const wchar_t* kAppName = L"Taskbar Quick Controls";
@@ -374,6 +376,7 @@ void ShowMenu() {
     AppendMenuW(langMenu, MF_STRING | (ar ? MF_CHECKED : 0), ID_LANG_AR, L"العربية");
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(langMenu), ar ? L"اللغة / Language" : L"Language / اللغة");
 
+    std::vector<monitors::Entry> screens = monitors::AddMenu(m, ID_MONITOR_BASE, ar);
     AppendMenuW(m, MF_STRING | (g_widgetBackground ? MF_CHECKED : 0), ID_WIDGET_BACKGROUND,
                 ar ? L"خلفية خلف النص (للشريط الشفاف)" : L"Background behind taskbar icons");
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART,
@@ -388,6 +391,11 @@ void ShowMenu() {
     UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, nullptr);
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
+
+    if (monitors::HandleMenu(cmd, ID_MONITOR_BASE, screens, kSettingsKey)) {
+        widget::Reposition();
+        return;
+    }
 
     switch (cmd) {
         case ID_UPDATE_NOW:
@@ -549,6 +557,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     controls::Init();
     g_lang = controls::LoadLanguage();
+    monitors::Chosen() = monitors::LoadChoice(kSettingsKey);
     widget::SetLanguage(g_lang);
 
     g_lightTaskbar = ReadPersonalizeBool(L"SystemUsesLightTheme", false);

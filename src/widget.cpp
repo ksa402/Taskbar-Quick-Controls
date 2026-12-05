@@ -1,4 +1,5 @@
 #include "widget.h"
+#include "monitors.h"
 #include "controls.h"
 
 #include <commctrl.h>
@@ -727,6 +728,7 @@ std::vector<std::pair<HWND, bool>> FindAllTaskbars() {
         ctx.list.push_back({ primary, true });
     }
     EnumWindows(EnumSecondaryProc, reinterpret_cast<LPARAM>(&ctx));
+    monitors::Filter(ctx.list);  // only the screen the user picked, if any
     return ctx.list;
 }
 
