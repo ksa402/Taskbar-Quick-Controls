@@ -246,8 +246,13 @@ void SlotToControl(int slotIdx, ControlKind& outKind, int& outMonIdx) {
 
 wchar_t IconForKind(ControlKind kind) {
     switch (kind) {
-        case ControlKind::Volume:
-            return (controls::IsMuted() || controls::GetValue(ControlKind::Volume) == 0) ? 0xE74F : 0xE767;
+        case ControlKind::Volume: {
+            int vol = controls::GetValue(ControlKind::Volume);
+            if (controls::IsMuted() || vol <= 0) return 0xE74F;
+            if (vol <= 33) return 0xE993;
+            if (vol <= 66) return 0xE994;
+            return 0xE995;
+        }
         case ControlKind::Brightness:
             return 0xE706;
         case ControlKind::Warmth:

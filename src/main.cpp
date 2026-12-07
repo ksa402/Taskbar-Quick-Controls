@@ -405,7 +405,7 @@ void ShowMenu() {
             break;
         case ID_CHECK_UPDATES:
             updater::CheckAsync(g_hwnd, WM_UPDATE_RESULT, L"ksa402/Taskbar-Quick-Controls",
-                                kSettingsKey, 1, 3, 4, 3, true);
+                                kSettingsKey, 1, 3, 5, 3, true);
             break;
         case ID_PER_MONITOR_BRIGHTNESS:
             controls::SetPerMonitorBrightness(!controls::IsPerMonitorBrightness());
@@ -485,7 +485,17 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
-            if (wp == TIMER_REPOSITION) { EnsureWidget(); KeepAutostartEntry(); }
+            if (wp == TIMER_REPOSITION) {
+                EnsureWidget();
+                KeepAutostartEntry();
+                static int lastVolTier = -1;
+                int v = controls::GetValue(ControlKind::Volume);
+                int tier = (controls::IsMuted() || v <= 0) ? 0 : (v <= 33 ? 1 : (v <= 66 ? 2 : 3));
+                if (tier != lastVolTier) {
+                    lastVolTier = tier;
+                    widget::Refresh();
+                }
+            }
             else if (wp == TIMER_REORDER_TIMEOUT) {
                 KillTimer(h, TIMER_REORDER_TIMEOUT);
                 if (controls::IsReorderMode()) {
@@ -495,7 +505,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             else if (wp == TIMER_UPDATE_CHECK) {
                 updater::CheckAsync(g_hwnd, WM_UPDATE_RESULT, L"ksa402/Taskbar-Quick-Controls",
-                                    kSettingsKey, 1, 3, 4, 3, false);
+                                    kSettingsKey, 1, 3, 5, 3, false);
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -587,7 +597,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     SetTimer(g_hwnd, TIMER_REPOSITION, 1000, nullptr);
     SetTimer(g_hwnd, TIMER_UPDATE_CHECK, 24 * 60 * 60 * 1000, nullptr);
     updater::CheckAsync(g_hwnd, WM_UPDATE_RESULT, L"ksa402/Taskbar-Quick-Controls",
-                        kSettingsKey, 1, 3, 4, 3, false);
+                        kSettingsKey, 1, 3, 5, 3, false);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
