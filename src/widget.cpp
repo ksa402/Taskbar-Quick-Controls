@@ -58,9 +58,10 @@ int DpiFor(HWND taskbar) {
 }
 int Px(HWND taskbar, int v) { return MulDiv(v, DpiFor(taskbar), 96); }
 
-// Background UI Automation lookup for Windows 11 Widgets button on primary taskbar.
+// Background UI Automation lookup for Windows 11 Widgets button and XAML system tray icons.
 SRWLOCK g_wbLock = SRWLOCK_INIT;
 RECT g_wbRect{};
+RECT g_xamlTrayRect{};
 HWND g_wbRectBar = nullptr;
 HWND g_wbTaskbar = nullptr;
 HANDLE g_wbWake = nullptr;
@@ -71,39 +72,89 @@ DWORD WINAPI WidgetsButtonThread(LPVOID) {
     IUIAutomationElement* btn = nullptr;
     HWND btnBar = nullptr;
     for (;;) {
-        WaitForSingleObject(g_wbWake, btnBar ? 5000 : INFINITE);
+        WaitForSingleObject(g_wbWake, btnBar ? 3000 : INFINITE);
         AcquireSRWLockShared(&g_wbLock);
         HWND bar = g_wbTaskbar;
         ReleaseSRWLockShared(&g_wbLock);
         if (btn && bar != btnBar) { btn->Release(); btn = nullptr; }
         btnBar = bar;
         RECT r{};
+        RECT xtr{};
         if (bar && IsWindow(bar)) {
             if (!uia)
                 CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), (void**)&uia);
-            if (uia && !btn) {
-                IUIAutomationElement* root = nullptr;
-                IUIAutomationCondition* cond = nullptr;
-                VARIANT id;
-                VariantInit(&id);
-                id.vt = VT_BSTR;
-                id.bstrVal = SysAllocString(L"WidgetsButton");
-                if (SUCCEEDED(uia->ElementFromHandle(bar, &root)) && root &&
-                    SUCCEEDED(uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, id, &cond)) && cond)
-                    root->FindFirst(TreeScope_Descendants, cond, &btn);
-                VariantClear(&id);
-                if (cond) cond->Release();
-                if (root) root->Release();
-            }
-            if (btn && FAILED(btn->get_CurrentBoundingRectangle(&r))) {
-                btn->Release();
-                btn = nullptr;
-                r = {};
+            IUIAutomationElement* root = nullptr;
+            if (uia && SUCCEEDED(uia->ElementFromHandle(bar, &root)) && root) {
+                if (!btn) {
+                    IUIAutomationCondition* cond = nullptr;
+                    VARIANT id;
+                    VariantInit(&id);
+                    id.vt = VT_BSTR;
+                    id.bstrVal = SysAllocString(L"WidgetsButton");
+                    if (SUCCEEDED(uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, id, &cond)) && cond)
+                        root->FindFirst(TreeScope_Descendants, cond, &btn);
+                    VariantClear(&id);
+                    if (cond) cond->Release();
+                }
+                if (btn && FAILED(btn->get_CurrentBoundingRectangle(&r))) {
+                    btn->Release();
+                    btn = nullptr;
+                    r = {};
+                }
+
+                // Measure Windows 11 XAML System Tray icons (Update icon, Chevron ^, Clock, Quick Settings, etc.)
+                RECT br{};
+                if (GetWindowRect(bar, &br) && br.right > br.left) {
+                    auto scanTray = [&](PROPERTYID propId, const wchar_t* val) {
+                        VARIANT v;
+                        VariantInit(&v);
+                        v.vt = VT_BSTR;
+                        v.bstrVal = SysAllocString(val);
+                        IUIAutomationCondition* c = nullptr;
+                        IUIAutomationCacheRequest* req = nullptr;
+                        IUIAutomationElementArray* all = nullptr;
+                        int n = 0;
+                        if (SUCCEEDED(uia->CreatePropertyCondition(propId, v, &c)) && c &&
+                            SUCCEEDED(uia->CreateCacheRequest(&req)) && req &&
+                            SUCCEEDED(req->AddProperty(UIA_BoundingRectanglePropertyId)) &&
+                            SUCCEEDED(root->FindAllBuildCache(TreeScope_Descendants, c, req, &all)) && all &&
+                            SUCCEEDED(all->get_Length(&n))) {
+                            for (int i = 0; i < n; i++) {
+                                IUIAutomationElement* el = nullptr;
+                                RECT er{};
+                                if (SUCCEEDED(all->GetElement(i, &el)) && el &&
+                                    SUCCEEDED(el->get_CachedBoundingRectangle(&er)) &&
+                                    er.right > er.left && er.bottom > er.top &&
+                                    er.left >= br.left && er.right <= br.right &&
+                                    er.top >= br.top - 4 && er.bottom <= br.bottom + 4) {
+                                    if (xtr.right <= xtr.left) {
+                                        xtr = er;
+                                    } else {
+                                        xtr.left = std::min(xtr.left, er.left);
+                                        xtr.top = std::min(xtr.top, er.top);
+                                        xtr.right = std::max(xtr.right, er.right);
+                                        xtr.bottom = std::max(xtr.bottom, er.bottom);
+                                    }
+                                }
+                                if (el) el->Release();
+                            }
+                        }
+                        if (all) all->Release();
+                        if (req) req->Release();
+                        if (c) c->Release();
+                        VariantClear(&v);
+                    };
+                    scanTray(UIA_AutomationIdPropertyId, L"SystemTrayIcon");
+                    scanTray(UIA_ClassNamePropertyId, L"SystemTray.NotifyIconView");
+                    scanTray(UIA_ClassNamePropertyId, L"SystemTray.ChevronIconView");
+                }
+                root->Release();
             }
         }
         AcquireSRWLockExclusive(&g_wbLock);
         if (bar && g_wbTaskbar == bar) {
             g_wbRect = r;
+            g_xamlTrayRect = xtr;
             g_wbRectBar = bar;
         }
         ReleaseSRWLockExclusive(&g_wbLock);
@@ -125,6 +176,13 @@ void WatchWidgetsButton(HWND taskbar) {
 RECT WidgetsButtonRect(HWND taskbar) {
     AcquireSRWLockShared(&g_wbLock);
     RECT r = (g_wbRectBar && g_wbRectBar == taskbar) ? g_wbRect : RECT{};
+    ReleaseSRWLockShared(&g_wbLock);
+    return r;
+}
+
+RECT XamlTrayRect(HWND taskbar) {
+    AcquireSRWLockShared(&g_wbLock);
+    RECT r = (g_wbRectBar && g_wbRectBar == taskbar) ? g_xamlTrayRect : RECT{};
     ReleaseSRWLockShared(&g_wbLock);
     return r;
 }
@@ -486,6 +544,12 @@ bool RepositionBar(BarInstance& b) {
         if (!tray) return true;
         GetWindowRect(tray, &tr);
         edge = rtl ? tr.right : tr.left;
+        RECT xtr = XamlTrayRect(b.taskbar);
+        if (xtr.right > xtr.left && xtr.top < bar.bottom && xtr.bottom > bar.top) {
+            int barMid = (bar.left + bar.right) / 2;
+            if (rtl) { if (xtr.right > edge && xtr.right < barMid) edge = xtr.right; }
+            else     { if (xtr.left < edge && xtr.left > barMid) edge = xtr.left; }
+        }
     } else {
         bool foundClock = false;
         for (const wchar_t* cls : { L"TrayNotifyWnd", L"ClockButton", L"TrayClockWClass" }) {
