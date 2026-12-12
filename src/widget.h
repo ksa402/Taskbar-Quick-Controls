@@ -13,6 +13,8 @@ void SetLanguage(AppLang lang);
 void SetLightTheme(bool light);
 void SetUpdateAvailable(const std::wstring& version);
 void SetBackground(bool on);
+void SetMoveMode(bool on);
+bool IsMoveMode();
 bool Reposition();
 HWND LastClickedWnd();
 RECT SlotScreenRect(HWND widgetWnd, int slotIdx);

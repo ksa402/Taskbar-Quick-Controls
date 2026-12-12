@@ -25,6 +25,7 @@ enum MenuId : UINT {
     ID_RESET_WARMTH = 100,
     ID_PER_MONITOR_BRIGHTNESS,
     ID_REORDER_MODE,
+    ID_MOVE_MODE,
     ID_LANG_EN,
     ID_LANG_AR,
     ID_WIDGET_BACKGROUND,
@@ -368,6 +369,8 @@ void ShowMenu() {
                 ar ? L"سطوع منفصل لكل شاشة" : L"Separate Brightness per monitor");
     AppendMenuW(m, MF_STRING | (controls::IsReorderMode() ? MF_CHECKED : 0), ID_REORDER_MODE,
                 ar ? L"تعديل ترتيب الأيقونات (سحب)" : L"Reorder icons (drag)");
+    AppendMenuW(m, MF_STRING | (widget::IsMoveMode() ? MF_CHECKED : 0), ID_MOVE_MODE,
+                ar ? L"وضع التحرير (سحب لتحريك الأداة)" : L"Edit mode (Drag to move)");
     AppendMenuW(m, MF_STRING, ID_RESET_WARMTH, ar ? L"إعادة ضبط صفار الشاشة (0%)" : L"Reset Eye Warmth (0%)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 
@@ -405,7 +408,7 @@ void ShowMenu() {
             break;
         case ID_CHECK_UPDATES:
             updater::CheckAsync(g_hwnd, WM_UPDATE_RESULT, L"ksa402/Taskbar-Quick-Controls",
-                                kSettingsKey, 1, 3, 8, 3, true);
+                                kSettingsKey, 1, 3, 9, 3, true);
             break;
         case ID_PER_MONITOR_BRIGHTNESS:
             controls::SetPerMonitorBrightness(!controls::IsPerMonitorBrightness());
@@ -413,10 +416,20 @@ void ShowMenu() {
             break;
         case ID_REORDER_MODE: {
             bool next = !controls::IsReorderMode();
+            if (next) widget::SetMoveMode(false);
             controls::SetReorderMode(next);
             if (next) SetTimer(g_hwnd, TIMER_REORDER_TIMEOUT, REORDER_TIMEOUT_MS, nullptr);
             else KillTimer(g_hwnd, TIMER_REORDER_TIMEOUT);
             widget::Refresh();
+            break;
+        }
+        case ID_MOVE_MODE: {
+            bool next = !widget::IsMoveMode();
+            if (next && controls::IsReorderMode()) {
+                controls::SetReorderMode(false);
+                KillTimer(g_hwnd, TIMER_REORDER_TIMEOUT);
+            }
+            widget::SetMoveMode(next);
             break;
         }
         case ID_RESET_WARMTH:
@@ -505,7 +518,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             else if (wp == TIMER_UPDATE_CHECK) {
                 updater::CheckAsync(g_hwnd, WM_UPDATE_RESULT, L"ksa402/Taskbar-Quick-Controls",
-                                    kSettingsKey, 1, 3, 8, 3, false);
+                                    kSettingsKey, 1, 3, 9, 3, false);
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -597,7 +610,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     SetTimer(g_hwnd, TIMER_REPOSITION, 1000, nullptr);
     SetTimer(g_hwnd, TIMER_UPDATE_CHECK, 24 * 60 * 60 * 1000, nullptr);
     updater::CheckAsync(g_hwnd, WM_UPDATE_RESULT, L"ksa402/Taskbar-Quick-Controls",
-                        kSettingsKey, 1, 3, 8, 3, false);
+                        kSettingsKey, 1, 3, 9, 3, false);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
