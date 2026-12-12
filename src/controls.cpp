@@ -151,7 +151,89 @@ bool WriteSystemVolume(int pct) {
     return ok;
 }
 
-// ---- Brightness (DDC/CI per-HMONITOR + WMI fallback) ------------------------------------------
+// ---- Brightness (HDR SDR White Level + DDC/CI per-HMONITOR + WMI fallback) --------------------
+
+struct DisplayConfigSetSdrWhiteLevel {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    ULONG sdrWhiteLevel;
+    BYTE finalValue;
+};
+
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kSetSdrWhiteLevelType =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(0xFFFFFFEE);  // -18
+
+bool FindDisplayTargetForDevice(const std::wstring& deviceName, LUID& outAdapterId, UINT32& outTargetId) {
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0)
+        return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS)
+        return false;
+
+    for (UINT32 i = 0; i < pathCount; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) == ERROR_SUCCESS &&
+            _wcsicmp(src.viewGdiDeviceName, deviceName.c_str()) == 0) {
+            outAdapterId = paths[i].targetInfo.adapterId;
+            outTargetId = paths[i].targetInfo.id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsMonitorHdrEnabled(const std::wstring& deviceName) {
+    LUID adapterId{};
+    UINT32 targetId = 0;
+    if (!FindDisplayTargetForDevice(deviceName, adapterId, targetId)) return false;
+
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info{};
+    info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    info.header.size = sizeof(info);
+    info.header.adapterId = adapterId;
+    info.header.id = targetId;
+    if (DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS) return false;
+    return info.advancedColorEnabled != 0;
+}
+
+bool ReadHdrSdrBrightness(const std::wstring& deviceName, int& outPct) {
+    LUID adapterId{};
+    UINT32 targetId = 0;
+    if (!FindDisplayTargetForDevice(deviceName, adapterId, targetId)) return false;
+
+    DISPLAYCONFIG_SDR_WHITE_LEVEL lvl{};
+    lvl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+    lvl.header.size = sizeof(lvl);
+    lvl.header.adapterId = adapterId;
+    lvl.header.id = targetId;
+    if (DisplayConfigGetDeviceInfo(&lvl.header) != ERROR_SUCCESS) return false;
+
+    // Windows maps 0..100% SDR content brightness to 1000..6000 (80..480 nits).
+    int pct = static_cast<int>(std::llround((static_cast<double>(lvl.SDRWhiteLevel) - 1000.0) / 50.0));
+    outPct = std::clamp(pct, 0, 100);
+    return true;
+}
+
+bool WriteHdrSdrBrightness(const std::wstring& deviceName, int pct) {
+    LUID adapterId{};
+    UINT32 targetId = 0;
+    if (!FindDisplayTargetForDevice(deviceName, adapterId, targetId)) return false;
+
+    pct = std::clamp(pct, 0, 100);
+    DisplayConfigSetSdrWhiteLevel req{};
+    req.header.type = kSetSdrWhiteLevelType;
+    req.header.size = sizeof(req);
+    req.header.adapterId = adapterId;
+    req.header.id = targetId;
+    req.sdrWhiteLevel = static_cast<ULONG>(1000 + pct * 50);
+    req.finalValue = 1;
+    return DisplayConfigSetDeviceInfo(&req.header) == ERROR_SUCCESS;
+}
 
 bool ReadDdcMonitorBrightness(HMONITOR hMon, int& outPct) {
     DWORD count = 0;
@@ -425,7 +507,8 @@ void RefreshMonitors() {
                 next[i].brightness = std::clamp(saved, -90, 100);
             } else {
                 int hw = 80;
-                if (ReadDdcMonitorBrightness(next[i].hMon, hw)) next[i].brightness = hw;
+                if (IsMonitorHdrEnabled(next[i].deviceName) && ReadHdrSdrBrightness(next[i].deviceName, hw)) next[i].brightness = hw;
+                else if (ReadDdcMonitorBrightness(next[i].hMon, hw)) next[i].brightness = hw;
                 else if (next[i].isPrimary && ReadWmiBrightness(hw)) next[i].brightness = hw;
                 else next[i].brightness = g_values[1];
             }
@@ -440,20 +523,32 @@ void RefreshMonitors() {
 
 void ApplyMonitorHardwareAndOverlay(MonitorEntry& m, int pct) {
     int hw = std::max(0, pct);
-    bool wroteDdc = WriteDdcMonitorBrightness(m.hMon, hw);
-    if (!wroteDdc && m.isPrimary) {
-        WriteWmiBrightness(hw);
+    if (IsMonitorHdrEnabled(m.deviceName) && WriteHdrSdrBrightness(m.deviceName, hw)) {
+        // HDR monitor brightness controlled via Windows SDR white level.
+    } else {
+        bool wroteDdc = WriteDdcMonitorBrightness(m.hMon, hw);
+        if (!wroteDdc && m.isPrimary) {
+            WriteWmiBrightness(hw);
+        }
     }
     ApplyOverlayToRect(m.dimWnd, m.rc, pct);
 }
 
 void ApplyUnifiedBrightness(int pct) {
     int hw = std::max(0, pct);
-    if (!WriteWmiBrightness(hw)) {
-        for (auto& m : g_monitors) WriteDdcMonitorBrightness(m.hMon, hw);
-    } else {
-        for (auto& m : g_monitors) {
-            if (!m.isPrimary) WriteDdcMonitorBrightness(m.hMon, hw);
+    bool anyNonHdrPrimary = false;
+    for (auto& m : g_monitors) {
+        if (IsMonitorHdrEnabled(m.deviceName) && WriteHdrSdrBrightness(m.deviceName, hw)) {
+            continue;
+        }
+        if (m.isPrimary) anyNonHdrPrimary = true;
+        else WriteDdcMonitorBrightness(m.hMon, hw);
+    }
+    if (anyNonHdrPrimary) {
+        if (!WriteWmiBrightness(hw)) {
+            for (auto& m : g_monitors) {
+                if (m.isPrimary) WriteDdcMonitorBrightness(m.hMon, hw);
+            }
         }
     }
     for (auto& m : g_monitors) {
