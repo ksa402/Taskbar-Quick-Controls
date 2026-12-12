@@ -11,9 +11,9 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
 ## Features
 
 - **3 Compact Taskbar Icons**:
-  1. **Volume**: Controls system master volume via Windows Core Audio (`IAudioEndpointVolume`).
+  1. **Volume**: Controls system master volume via Windows Core Audio (`IAudioEndpointVolume`), with a **dynamic volume icon** that automatically updates its sound wave arcs (`1–33%`, `34–66%`, `67–100%`) or shows the muted `X` icon at `0%`/muted.
   2. **Brightness (`-90%` to `100%`)**:
-     - `0%` to `100%`: Controls hardware display brightness (supports both laptop internal panels via WMI and external monitors via DDC/CI).
+     - `0%` to `100%`: Controls hardware display brightness (laptop internal panels via WMI and external monitors via DDC/CI) with **native Windows HDR support** (automatically adjusts Windows HDR SDR Content Brightness alongside physical backlight so HDR monitors reach full brightness).
      - `-1%` to `-90%`: Automatically activates a click-through, multi-monitor dimming overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) across all connected displays so you can dim the screen far below its hardware minimum.
   3. **Eye Warmth (Screen Color Temperature)**: Smoothly applies a warm amber blue-light filter across all monitors using `SetDeviceGammaRamp`.
 - **Mouse Wheel & Laptop Touchpad Friendly**:
@@ -43,6 +43,14 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
    - Start with Windows
    - Check for updates
    - Exit
+
+## Changelog
+
+- **v1.3.7**: Full HDR peak brightness fix — applies both Windows HDR SDR White Level and DDC/CI (or WMI) backlight together on HDR displays.
+- **v1.3.6**: Added native Windows HDR SDR Content Brightness support (`DisplayConfigSetDeviceInfo`) for HDR displays.
+- **v1.3.5**: Dynamic volume icon arcs based on current volume level (`0%`/muted `X`, 1/2/3 arcs), synced automatically with system volume.
+- **v1.3.4**: Added **Show on screen** option (all screens or a specific monitor).
+- **v1.3.2**: Improved **Start with Windows** persistence and Windows `StartupApproved\Run` handling.
 
 ## Building from Source
 
