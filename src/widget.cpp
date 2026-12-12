@@ -495,17 +495,21 @@ bool RepositionBar(BarInstance& b) {
         if (sib && IsWindowVisible(sib)) {
             RECT r{};
             GetWindowRect(sib, &r);
-            if (r.right > r.left && r.top < bar.bottom && r.bottom > bar.top) {
+            bool overlaps = r.right > r.left && r.top < bar.bottom && r.bottom > bar.top &&
+                            (rtl ? (r.left < edge + b.size.cx + px(6) && r.right > edge)
+                                 : (r.right > edge - b.size.cx - px(6) && r.left < edge));
+            if (overlaps) {
                 outRect = r;
-                if (rtl) { if (r.right > edge) edge = r.right; }
-                else     { if (r.left < edge) edge = r.left; }
+                edge = rtl ? r.right : r.left;
             }
         }
     };
 
     RECT br{}, ar{};
-    stepPastSibling(L"WirelessBatteryWidget", br);
-    stepPastSibling(L"AdhanTaskbarWidget", ar);
+    for (int pass = 0; pass < 2; pass++) {
+        stepPastSibling(L"WirelessBatteryWidget", br);
+        stepPastSibling(L"AdhanTaskbarWidget", ar);
+    }
 
     if (b.isPrimary && !rtl) {
         for (const wchar_t* cls : { L"ShellFeedsTaskbarViewWindow", L"DynamicContent2" }) {
