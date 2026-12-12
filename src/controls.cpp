@@ -523,32 +523,28 @@ void RefreshMonitors() {
 
 void ApplyMonitorHardwareAndOverlay(MonitorEntry& m, int pct) {
     int hw = std::max(0, pct);
-    if (IsMonitorHdrEnabled(m.deviceName) && WriteHdrSdrBrightness(m.deviceName, hw)) {
-        // HDR monitor brightness controlled via Windows SDR white level.
-    } else {
-        bool wroteDdc = WriteDdcMonitorBrightness(m.hMon, hw);
-        if (!wroteDdc && m.isPrimary) {
-            WriteWmiBrightness(hw);
-        }
+    if (IsMonitorHdrEnabled(m.deviceName)) {
+        WriteHdrSdrBrightness(m.deviceName, hw);
+    }
+    bool wroteDdc = WriteDdcMonitorBrightness(m.hMon, hw);
+    if (!wroteDdc && m.isPrimary) {
+        WriteWmiBrightness(hw);
     }
     ApplyOverlayToRect(m.dimWnd, m.rc, pct);
 }
 
 void ApplyUnifiedBrightness(int pct) {
     int hw = std::max(0, pct);
-    bool anyNonHdrPrimary = false;
     for (auto& m : g_monitors) {
-        if (IsMonitorHdrEnabled(m.deviceName) && WriteHdrSdrBrightness(m.deviceName, hw)) {
-            continue;
+        if (IsMonitorHdrEnabled(m.deviceName)) {
+            WriteHdrSdrBrightness(m.deviceName, hw);
         }
-        if (m.isPrimary) anyNonHdrPrimary = true;
-        else WriteDdcMonitorBrightness(m.hMon, hw);
     }
-    if (anyNonHdrPrimary) {
-        if (!WriteWmiBrightness(hw)) {
-            for (auto& m : g_monitors) {
-                if (m.isPrimary) WriteDdcMonitorBrightness(m.hMon, hw);
-            }
+    if (!WriteWmiBrightness(hw)) {
+        for (auto& m : g_monitors) WriteDdcMonitorBrightness(m.hMon, hw);
+    } else {
+        for (auto& m : g_monitors) {
+            if (!m.isPrimary) WriteDdcMonitorBrightness(m.hMon, hw);
         }
     }
     for (auto& m : g_monitors) {
