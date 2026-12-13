@@ -1,7 +1,7 @@
 #include "widget.h"
 #include "monitors.h"
 #include "controls.h"
-#include "taskbar_dock.h"
+#include "taskbar_order.h"
 
 #include <commctrl.h>
 #include <uiautomation.h>
@@ -29,9 +29,6 @@ struct BarInstance {
     int lastW = -1;
     int lastDpi = 0;
     int lastLeft = -1;
-    int dockEdge = 0;      // screen X the widget is docked against
-    RECT dockWb{};         // Windows 11 Widgets button, if any
-    int publishedW = -1;   // width the siblings were last told about
     SIZE size{};
     RECT lastTray{};
     RECT lastBar{};
@@ -47,7 +44,6 @@ HWND g_lastClickedWnd = nullptr;
 bool g_light = false;
 bool g_background = false;
 bool g_moveMode = false;
-taskbar_dock::Side g_dockSide = taskbar_dock::Side::Right;
 bool g_updateDot = false;
 std::wstring g_updateVer;
 AppLang g_lang = AppLang::English;
@@ -585,10 +581,16 @@ bool RepositionBar(BarInstance& b) {
 
     RECT wb = b.isPrimary ? WidgetsButtonRect(b.taskbar) : RECT{};
     RECT br{}, ar{};
-    b.dockEdge = edge;
-    b.dockWb = wb;
-    int left = taskbar_dock::ComputeClientLeft(b.taskbar, b.wnd, kClass, b.size.cx, px(4),
-                                               rtl, bar, edge, wb, g_dockSide);
+    // Sit right after the widget before this one in the shared order (or by the tray when it is the first).
+    int dockEdge = taskbar_order::EdgeAfterPredecessors(b.taskbar, b.wnd, kClass, edge, bar, rtl);
+    if (wb.right > wb.left && wb.top < bar.bottom && wb.bottom > bar.top &&
+        (rtl ? (wb.left < dockEdge + b.size.cx + px(4) && wb.right > dockEdge)
+             : (wb.right > dockEdge - b.size.cx - px(4) && wb.left < dockEdge)))
+        dockEdge = rtl ? wb.right : wb.left;
+    // On a right-to-left taskbar the client x of a window is its screen right edge, so this works for both.
+    POINT dp{ dockEdge, bar.top };
+    ScreenToClient(b.taskbar, &dp);
+    int left = dp.x - b.size.cx - px(4);
 
     if (b.rebar && IsWindow(b.rebar)) {
         RECT rr{};
@@ -611,11 +613,11 @@ bool RepositionBar(BarInstance& b) {
     b.lastBar = bar;
     b.lastW = b.size.cx;
     b.lastLeft = left;
+    RECT before{}, after{};
+    GetWindowRect(b.wnd, &before);
     SetWindowPos(b.wnd, HWND_TOP, left, 0, b.size.cx, b.size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    if (b.publishedW != b.size.cx) {
-        b.publishedW = b.size.cx;
-        taskbar_dock::BroadcastReflow();  // siblings make room at once
-    }
+    GetWindowRect(b.wnd, &after);
+    if (!EqualRect(&before, &after)) taskbar_order::BroadcastReflow();  // the widgets after this one follow at once
     return true;
 }
 
@@ -626,7 +628,7 @@ void CALLBACK MoveIdleTimerProc(HWND, UINT, UINT_PTR, DWORD);
 // Edit mode locks itself after a minute without moving the widget.
 void TouchMoveMode() {
     if (g_moveIdleTimer) { KillTimer(nullptr, g_moveIdleTimer); g_moveIdleTimer = 0; }
-    if (g_moveMode) g_moveIdleTimer = SetTimer(nullptr, 0, taskbar_dock::kMoveModeIdleMs, MoveIdleTimerProc);
+    if (g_moveMode) g_moveIdleTimer = SetTimer(nullptr, 0, taskbar_order::kEditIdleMs, MoveIdleTimerProc);
 }
 
 void CALLBACK MoveIdleTimerProc(HWND, UINT, UINT_PTR, DWORD) {
@@ -645,7 +647,7 @@ void RepositionAll() {
 
 LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* b = reinterpret_cast<BarInstance*>(GetWindowLongPtrW(h, GWLP_USERDATA));
-    if (msg == taskbar_dock::ReflowMsg()) {
+    if (msg == taskbar_order::ReflowMsg()) {
         RepositionAll();
         return 0;
     }
@@ -662,8 +664,7 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     POINT pt{};
                     GetCursorPos(&pt);
                     TouchMoveMode();
-                    if (taskbar_dock::HandleDragMove(b->taskbar, b->wnd, kClass, L"Software\\TaskbarQuickControls", pt, g_dockSide,
-                                                     b->size.cx, Px(b->taskbar, 4), b->dockEdge, b->dockWb)) {
+                    if (taskbar_order::ReorderAt(b->taskbar, b->wnd, kClass, pt)) {
                         RepositionAll();
                     }
                     return 0;
@@ -877,8 +878,6 @@ bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme) {
     g_notify = notifyWnd;
     g_clickMsg = clickMsg;
     g_light = lightTheme;
-    g_dockSide = taskbar_dock::LoadSide(L"Software\\TaskbarQuickControls");
-    taskbar_dock::PublishSide(kClass, g_dockSide);
     return Reposition();
 }
 
