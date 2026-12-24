@@ -1,7 +1,8 @@
 #include "controls.h"
+#include "brightness.h"
 
 #include <endpointvolume.h>
-#include <highlevelmonitorconfigurationapi.h>
+#include <lowlevelmonitorconfigurationapi.h>
 #include <mmdeviceapi.h>
 #include <physicalmonitorenumerationapi.h>
 #include <wbemidl.h>
@@ -9,6 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -21,6 +25,8 @@ struct MonitorEntry {
     RECT rc{};
     bool isPrimary = false;
     std::wstring deviceName;
+    std::wstring id;        // stable identity: \\.\DISPLAYn and the list position can move to another monitor
+    bool internal = false;  // laptop panel
     int brightness = 80;
     HWND dimWnd = nullptr;
 };
@@ -31,7 +37,8 @@ bool g_perMonitor = false;
 bool g_reorderMode = false;
 std::vector<MonitorEntry> g_monitors;
 std::vector<std::wstring> g_savedOrder;
-HWND g_unifiedDimWnd = nullptr;
+HWND g_notifyWnd = nullptr;
+UINT g_displayMsg = 0;
 
 bool ReadRegDword(const wchar_t* name, int& out) {
     DWORD v = 0, sz = sizeof(v);
@@ -110,6 +117,8 @@ std::wstring MonitorBrightnessRegName(int idx) {
     return buf;
 }
 
+std::wstring MonitorBrightnessRegName(const std::wstring& id) { return L"SavedBrightness_" + id; }
+
 // ---- Volume (Core Audio) ----------------------------------------------------------------------
 
 IAudioEndpointVolume* GetAudioEndpoint() {
@@ -162,7 +171,7 @@ struct DisplayConfigSetSdrWhiteLevel {
 constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kSetSdrWhiteLevelType =
     static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(0xFFFFFFEE);  // -18
 
-bool FindDisplayTargetForDevice(const std::wstring& deviceName, LUID& outAdapterId, UINT32& outTargetId) {
+bool FindDisplayTargetForDevice(const std::wstring& deviceName, DISPLAYCONFIG_PATH_TARGET_INFO& outTarget) {
     UINT32 pathCount = 0, modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0)
         return false;
@@ -179,38 +188,54 @@ bool FindDisplayTargetForDevice(const std::wstring& deviceName, LUID& outAdapter
         src.header.id = paths[i].sourceInfo.id;
         if (DisplayConfigGetDeviceInfo(&src.header) == ERROR_SUCCESS &&
             _wcsicmp(src.viewGdiDeviceName, deviceName.c_str()) == 0) {
-            outAdapterId = paths[i].targetInfo.adapterId;
-            outTargetId = paths[i].targetInfo.id;
+            outTarget = paths[i].targetInfo;
             return true;
         }
     }
     return false;
 }
 
-bool IsMonitorHdrEnabled(const std::wstring& deviceName) {
-    LUID adapterId{};
-    UINT32 targetId = 0;
-    if (!FindDisplayTargetForDevice(deviceName, adapterId, targetId)) return false;
+void ReadMonitorIdentity(MonitorEntry& m) {
+    m.id = m.deviceName;
+    DISPLAYCONFIG_PATH_TARGET_INFO target{};
+    if (!FindDisplayTargetForDevice(m.deviceName, target)) return;
+    m.internal = target.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+                 target.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS ||
+                 target.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+                 target.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
+
+    DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+    name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    name.header.size = sizeof(name);
+    name.header.adapterId = target.adapterId;
+    name.header.id = target.id;
+    if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS && name.monitorDevicePath[0])
+        m.id = name.monitorDevicePath;
+}
+
+brightness::HdrState ReadHdrState(const std::wstring& deviceName) {
+    DISPLAYCONFIG_PATH_TARGET_INFO target{};
+    if (!FindDisplayTargetForDevice(deviceName, target)) return brightness::HdrState::Unknown;
 
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info{};
     info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
     info.header.size = sizeof(info);
-    info.header.adapterId = adapterId;
-    info.header.id = targetId;
-    if (DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS) return false;
-    return info.advancedColorEnabled != 0;
+    info.header.adapterId = target.adapterId;
+    info.header.id = target.id;
+    if (DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS) return brightness::HdrState::Unknown;
+    // wideColorEnforced: Windows 11 automatic color management on an SDR display, which is not HDR.
+    return (info.advancedColorEnabled && !info.wideColorEnforced) ? brightness::HdrState::On : brightness::HdrState::Off;
 }
 
 bool ReadHdrSdrBrightness(const std::wstring& deviceName, int& outPct) {
-    LUID adapterId{};
-    UINT32 targetId = 0;
-    if (!FindDisplayTargetForDevice(deviceName, adapterId, targetId)) return false;
+    DISPLAYCONFIG_PATH_TARGET_INFO target{};
+    if (!FindDisplayTargetForDevice(deviceName, target)) return false;
 
     DISPLAYCONFIG_SDR_WHITE_LEVEL lvl{};
     lvl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
     lvl.header.size = sizeof(lvl);
-    lvl.header.adapterId = adapterId;
-    lvl.header.id = targetId;
+    lvl.header.adapterId = target.adapterId;
+    lvl.header.id = target.id;
     if (DisplayConfigGetDeviceInfo(&lvl.header) != ERROR_SUCCESS) return false;
 
     // Windows maps 0..100% SDR content brightness to 1000..6000 (80..480 nits).
@@ -220,56 +245,89 @@ bool ReadHdrSdrBrightness(const std::wstring& deviceName, int& outPct) {
 }
 
 bool WriteHdrSdrBrightness(const std::wstring& deviceName, int pct) {
-    LUID adapterId{};
-    UINT32 targetId = 0;
-    if (!FindDisplayTargetForDevice(deviceName, adapterId, targetId)) return false;
+    DISPLAYCONFIG_PATH_TARGET_INFO target{};
+    if (!FindDisplayTargetForDevice(deviceName, target)) return false;
 
     pct = std::clamp(pct, 0, 100);
     DisplayConfigSetSdrWhiteLevel req{};
     req.header.type = kSetSdrWhiteLevelType;
     req.header.size = sizeof(req);
-    req.header.adapterId = adapterId;
-    req.header.id = targetId;
+    req.header.adapterId = target.adapterId;
+    req.header.id = target.id;
     req.sdrWhiteLevel = static_cast<ULONG>(1000 + pct * 50);
     req.finalValue = 1;
     return DisplayConfigSetDeviceInfo(&req.header) == ERROR_SUCCESS;
 }
 
-bool ReadDdcMonitorBrightness(HMONITOR hMon, int& outPct) {
+// Brightness is code 0x10 in the MCCS standard. Some monitors only have the older backlight codes.
+struct DdcControl {
+    BYTE code = 0;
+    DWORD maxB = 0;
+};
+
+// Calls fn(handle, index) for each physical monitor behind hMon; true if any call returned true.
+template <typename Fn>
+bool ForEachPhysicalMonitor(HMONITOR hMon, Fn fn) {
     DWORD count = 0;
     if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return false;
     std::vector<PHYSICAL_MONITOR> mons(count);
-    bool ok = false;
-    if (GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) {
-        for (DWORD i = 0; i < count; i++) {
-            DWORD minB = 0, curB = 0, maxB = 0;
-            if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-                outPct = std::clamp(static_cast<int>(std::llround(100.0 * (curB - minB) / (maxB - minB))), 0, 100);
-                ok = true;
-                break;
-            }
-        }
-        DestroyPhysicalMonitors(count, mons.data());
-    }
-    return ok;
+    if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return false;
+    bool any = false;
+    for (DWORD i = 0; i < count; i++) any = fn(mons[i].hPhysicalMonitor, i) || any;
+    DestroyPhysicalMonitors(count, mons.data());
+    return any;
 }
 
-bool WriteDdcMonitorBrightness(HMONITOR hMon, int pct) {
-    DWORD count = 0;
-    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return false;
-    std::vector<PHYSICAL_MONITOR> mons(count);
-    bool ok = false;
-    if (GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) {
-        for (DWORD i = 0; i < count; i++) {
-            DWORD minB = 0, curB = 0, maxB = 0;
-            if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-                DWORD target = minB + static_cast<DWORD>(std::llround((maxB - minB) * (pct / 100.0)));
-                if (SetMonitorBrightness(mons[i].hPhysicalMonitor, target)) ok = true;
+// Some monitors garble many of their replies, so one failed read says nothing.
+bool ReadDdc(HANDLE mon, DdcControl& control, int& outPct) {
+    for (BYTE code : { BYTE(0x10), BYTE(0x13), BYTE(0x6B) }) {
+        bool unsupported = false;
+        for (int i = 0; i < 3 && !unsupported; i++) {
+            DWORD cur = 0, maxB = 0;
+            if (GetVCPFeatureAndVCPFeatureReply(mon, code, nullptr, &cur, &maxB)) {
+                if (maxB == 0) { unsupported = true; break; }
+                control = { code, maxB };
+                outPct = static_cast<int>(std::llround(100.0 * std::min(cur, maxB) / maxB));
+                return true;
             }
+            unsupported = GetLastError() == static_cast<DWORD>(ERROR_GRAPHICS_DDCCI_VCP_NOT_SUPPORTED);
+            if (!unsupported) Sleep(40);
         }
-        DestroyPhysicalMonitors(count, mons.data());
+        if (!unsupported) return false;  // no clear answer: do not guess another code
     }
-    return ok;
+    return false;
+}
+
+bool ReadDdcMonitorBrightness(HMONITOR hMon, int& outPct) {
+    bool done = false;
+    return ForEachPhysicalMonitor(hMon, [&](HANDLE mon, DWORD) {
+        DdcControl control;
+        if (!done) done = ReadDdc(mon, control, outPct);
+        return done;
+    });
+}
+
+// The code and maximum never change, so they are read once: a write is then a single command that does not
+// depend on a reply.
+bool WriteDdcMonitorBrightness(const brightness::Display& d, int pct) {
+    static std::mutex mu;
+    static std::map<std::pair<std::wstring, DWORD>, DdcControl> known;
+    return ForEachPhysicalMonitor(d.mon, [&](HANDLE mon, DWORD i) {
+        const std::pair<std::wstring, DWORD> key{ d.id, i };
+        DdcControl c;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = known.find(key);
+            if (it != known.end()) c = it->second;
+        }
+        if (!c.code) {
+            int cur = 0;
+            if (!ReadDdc(mon, c, cur)) return false;
+            std::lock_guard<std::mutex> lk(mu);
+            known[key] = c;
+        }
+        return SetVCPFeature(mon, c.code, static_cast<DWORD>(std::llround(c.maxB * (pct / 100.0)))) != FALSE;
+    });
 }
 
 IWbemServices* ConnectWmi() {
@@ -291,17 +349,33 @@ IWbemServices* ConnectWmi() {
     return svc;
 }
 
-bool ReadWmiBrightness(int& outPct) {
+// A WMI instance name is the monitor's device path in another form:
+//   \\?\DISPLAY#ABC1234#5&1&0&UID256#{guid}  ->  DISPLAY\ABC1234\5&1&0&UID256_0
+bool IsWmiInstanceOf(IWbemClassObject* obj, const std::wstring& monitorId) {
+    if (monitorId.rfind(L"\\\\?\\", 0) != 0) return false;
+    std::wstring want = monitorId.substr(4, monitorId.rfind(L'#') - 4);
+    std::replace(want.begin(), want.end(), L'#', L'\\');
+    want += L'_';
+    VARIANT v;
+    VariantInit(&v);
+    bool same = SUCCEEDED(obj->Get(L"InstanceName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR &&
+                _wcsnicmp(v.bstrVal, want.c_str(), want.size()) == 0;
+    VariantClear(&v);
+    return same;
+}
+
+bool ReadWmiBrightness(const std::wstring& monitorId, int& outPct) {
     IWbemServices* svc = ConnectWmi();
     if (!svc) return false;
     bool ok = false;
     BSTR lang = SysAllocString(L"WQL");
-    BSTR query = SysAllocString(L"SELECT CurrentBrightness FROM WmiMonitorBrightness");
+    BSTR query = SysAllocString(L"SELECT * FROM WmiMonitorBrightness");
     IEnumWbemClassObject* en = nullptr;
     if (lang && query && SUCCEEDED(svc->ExecQuery(lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) && en) {
         IWbemClassObject* obj = nullptr;
         ULONG ret = 0;
-        if (SUCCEEDED(en->Next(WBEM_INFINITE, 1, &obj, &ret)) && ret == 1 && obj) {
+        while (!ok && SUCCEEDED(en->Next(WBEM_INFINITE, 1, &obj, &ret)) && ret == 1 && obj) {
+            if (!IsWmiInstanceOf(obj, monitorId)) { obj->Release(); continue; }
             VARIANT v;
             VariantInit(&v);
             if (SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &v, nullptr, nullptr))) {
@@ -319,7 +393,7 @@ bool ReadWmiBrightness(int& outPct) {
     return ok;
 }
 
-bool WriteWmiBrightness(int pct) {
+bool WriteWmiBrightness(const std::wstring& monitorId, int pct) {
     IWbemServices* svc = ConnectWmi();
     if (!svc) return false;
     bool ok = false;
@@ -337,6 +411,7 @@ bool WriteWmiBrightness(int pct) {
             IWbemClassObject* inst = nullptr;
             ULONG ret = 0;
             while (SUCCEEDED(en->Next(WBEM_INFINITE, 1, &inst, &ret)) && ret == 1 && inst) {
+                if (!IsWmiInstanceOf(inst, monitorId)) { inst->Release(); continue; }
                 VARIANT path;
                 VariantInit(&path);
                 if (SUCCEEDED(inst->Get(L"__PATH", 0, &path, nullptr, nullptr)) && path.vt == VT_BSTR) {
@@ -373,7 +448,18 @@ bool WriteWmiBrightness(int pct) {
     return ok;
 }
 
-// ---- Warmth / Eye Protection (Gamma Ramp) -----------------------------------------------------
+// Laptop panels use WMI and most monitors use DDC/CI, but each can be the other way round.
+bool WriteBacklight(const brightness::Display& d, int pct) {
+    if (d.internal) return WriteWmiBrightness(d.id, pct) || WriteDdcMonitorBrightness(d, pct);
+    return WriteDdcMonitorBrightness(d, pct) || WriteWmiBrightness(d.id, pct);
+}
+
+bool ReadBacklight(const brightness::Display& d, int& outPct) {
+    if (d.internal) return ReadWmiBrightness(d.id, outPct) || ReadDdcMonitorBrightness(d.mon, outPct);
+    return ReadDdcMonitorBrightness(d.mon, outPct) || ReadWmiBrightness(d.id, outPct);
+}
+
+// ---- Warmth / Eye// ---- Warmth / Eye Protection (Gamma Ramp) -----------------------------------------------------
 
 struct GammaCtx {
     WORD ramp[3][256];
@@ -409,7 +495,7 @@ void ApplyWarmthGamma(int pct) {
     EnumDisplayMonitors(nullptr, nullptr, EnumGammaProc, reinterpret_cast<LPARAM>(&ctx));
 }
 
-// ---- Dimming Overlay (per-monitor or unified) -------------------------------------------------
+// ---- Dimming Overlay (one per monitor) -------------------------------------------------
 
 LRESULT CALLBACK DimOverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -428,12 +514,12 @@ void EnsureDimClass() {
     }
 }
 
-void ApplyOverlayToRect(HWND& wnd, const RECT& rc, int brightnessPct) {
-    if (brightnessPct >= 0) {
+void ApplyOverlayToRect(HWND& wnd, const RECT& rc, int dimPct) {
+    if (dimPct <= 0) {
         if (wnd && IsWindow(wnd)) ShowWindow(wnd, SW_HIDE);
         return;
     }
-    int dimPct = std::clamp(-brightnessPct, 1, 90);
+    dimPct = std::min(dimPct, 90);
     BYTE alpha = static_cast<BYTE>(MulDiv(dimPct, 255, 100));
     EnsureDimClass();
 
@@ -456,13 +542,6 @@ void ApplyOverlayToRect(HWND& wnd, const RECT& rc, int brightnessPct) {
     }
 }
 
-void HideAllDimOverlays() {
-    if (g_unifiedDimWnd && IsWindow(g_unifiedDimWnd)) ShowWindow(g_unifiedDimWnd, SW_HIDE);
-    for (auto& m : g_monitors) {
-        if (m.dimWnd && IsWindow(m.dimWnd)) ShowWindow(m.dimWnd, SW_HIDE);
-    }
-}
-
 // ---- Monitor Enumeration ----------------------------------------------------------------------
 
 BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC, LPRECT, LPARAM lp) {
@@ -475,9 +554,27 @@ BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC, LPRECT, LPARAM lp) {
         e.rc = mi.rcMonitor;
         e.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
         e.deviceName = mi.szDevice;
+        ReadMonitorIdentity(e);
         out->push_back(std::move(e));
     }
     return TRUE;
+}
+
+brightness::Display ToDisplay(const MonitorEntry& m, int pct) {
+    brightness::Display d;
+    d.id = m.id;
+    d.device = m.deviceName;
+    d.mon = m.hMon;
+    d.internal = m.internal;
+    d.pct = std::max(0, pct);
+    return d;
+}
+
+// The level the display is at now, in the same terms the slider uses.
+bool ReadCurrentBrightness(const MonitorEntry& m, int& outPct) {
+    if (!m.internal && ReadHdrState(m.deviceName) == brightness::HdrState::On)
+        return ReadHdrSdrBrightness(m.deviceName, outPct);
+    return ReadBacklight(ToDisplay(m, 0), outPct);
 }
 
 void RefreshMonitors() {
@@ -490,10 +587,10 @@ void RefreshMonitors() {
     });
 
     for (size_t i = 0; i < next.size(); i++) {
-        // Preserve existing dimWnd & brightness if same deviceName, else load from Registry.
+        // Preserve existing dimWnd & brightness if same monitor, else load from Registry.
         bool matched = false;
         for (auto& old : g_monitors) {
-            if (old.deviceName == next[i].deviceName) {
+            if (old.id == next[i].id) {
                 next[i].dimWnd = old.dimWnd;
                 next[i].brightness = old.brightness;
                 old.dimWnd = nullptr;
@@ -503,14 +600,15 @@ void RefreshMonitors() {
         }
         if (!matched) {
             int saved = g_values[1];
-            if (ReadRegDword(MonitorBrightnessRegName(static_cast<int>(i)).c_str(), saved)) {
+            // The value saved by position is from versions before 1.3.13.
+            if (ReadRegDword(MonitorBrightnessRegName(next[i].id).c_str(), saved)) {
+                next[i].brightness = std::clamp(saved, -90, 100);
+            } else if (ReadRegDword(MonitorBrightnessRegName(static_cast<int>(i)).c_str(), saved)) {
+                WriteRegDword(MonitorBrightnessRegName(next[i].id).c_str(), saved);
                 next[i].brightness = std::clamp(saved, -90, 100);
             } else {
-                int hw = 80;
-                if (IsMonitorHdrEnabled(next[i].deviceName) && ReadHdrSdrBrightness(next[i].deviceName, hw)) next[i].brightness = hw;
-                else if (ReadDdcMonitorBrightness(next[i].hMon, hw)) next[i].brightness = hw;
-                else if (next[i].isPrimary && ReadWmiBrightness(hw)) next[i].brightness = hw;
-                else next[i].brightness = g_values[1];
+                next[i].brightness = g_values[1];
+                ReadCurrentBrightness(next[i], next[i].brightness);
             }
         }
     }
@@ -521,42 +619,32 @@ void RefreshMonitors() {
     g_monitors = std::move(next);
 }
 
-void ApplyMonitorHardwareAndOverlay(MonitorEntry& m, int pct) {
-    int hw = std::max(0, pct);
-    if (IsMonitorHdrEnabled(m.deviceName)) {
-        WriteHdrSdrBrightness(m.deviceName, hw);
+void ApplyOverlays() {
+    for (auto& m : g_monitors) {
+        int pct = g_perMonitor ? m.brightness : g_values[1];
+        // Below 0 the overlay dims further than the hardware can. Without a working brightness control it does
+        // all of the dimming, spread over the whole slider.
+        int dim = brightness::NeedsSoftwareDimming(m.id) ? MulDiv(100 - pct, 90, 190) : -pct;
+        ApplyOverlayToRect(m.dimWnd, m.rc, dim);
     }
-    bool wroteDdc = WriteDdcMonitorBrightness(m.hMon, hw);
-    if (!wroteDdc && m.isPrimary) {
-        WriteWmiBrightness(hw);
-    }
-    ApplyOverlayToRect(m.dimWnd, m.rc, pct);
 }
 
-void ApplyUnifiedBrightness(int pct) {
-    int hw = std::max(0, pct);
-    for (auto& m : g_monitors) {
-        if (IsMonitorHdrEnabled(m.deviceName)) {
-            WriteHdrSdrBrightness(m.deviceName, hw);
-        }
-    }
-    if (!WriteWmiBrightness(hw)) {
-        for (auto& m : g_monitors) WriteDdcMonitorBrightness(m.hMon, hw);
-    } else {
-        for (auto& m : g_monitors) {
-            if (!m.isPrimary) WriteDdcMonitorBrightness(m.hMon, hw);
-        }
-    }
-    for (auto& m : g_monitors) {
-        if (m.dimWnd && IsWindow(m.dimWnd)) ShowWindow(m.dimWnd, SW_HIDE);
-    }
-    RECT virt{
-        GetSystemMetrics(SM_XVIRTUALSCREEN),
-        GetSystemMetrics(SM_YVIRTUALSCREEN),
-        GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
-        GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
-    };
-    ApplyOverlayToRect(g_unifiedDimWnd, virt, pct);
+void SyncBrightness(bool force, DWORD delayMs = 0) {
+    std::vector<brightness::Display> displays;
+    for (const auto& m : g_monitors) displays.push_back(ToDisplay(m, g_perMonitor ? m.brightness : g_values[1]));
+    brightness::Sync(displays, force, delayMs);
+    ApplyOverlays();
+}
+
+void StartBrightness() {
+    brightness::Backend hw;
+    hw.hdr = [](const brightness::Display& d) { return ReadHdrState(d.device); };
+    hw.writeSdrWhite = [](const brightness::Display& d, int pct) { return WriteHdrSdrBrightness(d.device, pct); };
+    hw.writeBacklight = WriteBacklight;
+    hw.readBacklight = ReadBacklight;
+    brightness::Start(std::move(hw), [] {
+        if (g_notifyWnd) PostMessageW(g_notifyWnd, g_displayMsg, 0, 0);
+    });
 }
 
 }  // namespace
@@ -581,8 +669,7 @@ void SetPerMonitorBrightness(bool on) {
     g_perMonitor = on;
     WriteRegDword(L"PerMonitorBrightness", on ? 1 : 0);
     RefreshMonitors();
-    HideAllDimOverlays();
-    ReapplyDisplaySettings();
+    SyncBrightness(true);
 }
 
 int MonitorCount() {
@@ -639,7 +726,9 @@ void MoveSlot(int fromIdx, int toIdx) {
     SaveSlotOrder(slots);
 }
 
-void Init() {
+void Init(HWND notifyWnd, UINT displayMsg) {
+    g_notifyWnd = notifyWnd;
+    g_displayMsg = displayMsg;
     LoadSavedOrder();
     int pm = 0;
     if (ReadRegDword(L"PerMonitorBrightness", pm)) g_perMonitor = (pm != 0);
@@ -653,20 +742,20 @@ void Init() {
         WriteRegDword(RegName(ControlKind::Volume), v);
     }
 
+    bool firstRun = false;
     if (ReadRegDword(RegName(ControlKind::Brightness), v)) {
         g_values[1] = std::clamp(v, -90, 100);
     } else {
-        int hw = 80;
-        if (ReadWmiBrightness(hw)) g_values[1] = hw;
-        WriteRegDword(RegName(ControlKind::Brightness), g_values[1]);
+        firstRun = true;
     }
 
     RefreshMonitors();
-    if (g_perMonitor) {
-        for (auto& m : g_monitors) ApplyMonitorHardwareAndOverlay(m, m.brightness);
-    } else {
-        ApplyUnifiedBrightness(g_values[1]);
+    if (firstRun) {  // start from the level the main display is at
+        if (!g_monitors.empty()) ReadCurrentBrightness(g_monitors[0], g_values[1]);
+        WriteRegDword(RegName(ControlKind::Brightness), g_values[1]);
     }
+    StartBrightness();
+    SyncBrightness(true);
 
     if (ReadRegDword(RegName(ControlKind::Warmth), v)) {
         g_values[2] = std::clamp(v, 0, 100);
@@ -678,10 +767,7 @@ void Init() {
 }
 
 void Shutdown() {
-    if (g_unifiedDimWnd && IsWindow(g_unifiedDimWnd)) {
-        DestroyWindow(g_unifiedDimWnd);
-        g_unifiedDimWnd = nullptr;
-    }
+    brightness::Stop();
     for (auto& m : g_monitors) {
         if (m.dimWnd && IsWindow(m.dimWnd)) {
             DestroyWindow(m.dimWnd);
@@ -718,8 +804,9 @@ void SetValue(ControlKind kind, int pct, int monIdx) {
 
     if (kind == ControlKind::Brightness && g_perMonitor && monIdx >= 0 && monIdx < static_cast<int>(g_monitors.size())) {
         g_monitors[monIdx].brightness = pct;
-        WriteRegDword(MonitorBrightnessRegName(monIdx).c_str(), pct);
-        ApplyMonitorHardwareAndOverlay(g_monitors[monIdx], pct);
+        WriteRegDword(MonitorBrightnessRegName(g_monitors[monIdx].id).c_str(), pct);
+        brightness::Set(g_monitors[monIdx].id, pct);
+        ApplyOverlays();
         return;
     }
 
@@ -732,7 +819,8 @@ void SetValue(ControlKind kind, int pct, int monIdx) {
             WriteSystemVolume(pct);
             break;
         case ControlKind::Brightness:
-            ApplyUnifiedBrightness(pct);
+            for (const auto& m : g_monitors) brightness::Set(m.id, pct);
+            ApplyOverlays();
             break;
         case ControlKind::Warmth:
             ApplyWarmthGamma(pct);
@@ -747,15 +835,16 @@ void Adjust(ControlKind kind, int delta, int monIdx) {
     SetValue(kind, cur + delta, monIdx);
 }
 
-void ReapplyDisplaySettings() {
+void OnDisplayStateChanged() {
+    ApplyWarmthGamma(g_values[static_cast<int>(ControlKind::Warmth)]);  // switching HDR resets the gamma ramp
+    ApplyOverlays();
+}
+
+void ReapplyDisplaySettings(bool resumed) {
     RefreshMonitors();
     ApplyWarmthGamma(g_values[static_cast<int>(ControlKind::Warmth)]);
-    if (g_perMonitor) {
-        if (g_unifiedDimWnd && IsWindow(g_unifiedDimWnd)) ShowWindow(g_unifiedDimWnd, SW_HIDE);
-        for (auto& m : g_monitors) ApplyMonitorHardwareAndOverlay(m, m.brightness);
-    } else {
-        ApplyUnifiedBrightness(g_values[1]);
-    }
+    // A resolution change must not touch the brightness; only new displays need it. After sleep, all do.
+    SyncBrightness(resumed, 1500);
 }
 
 }  // namespace controls

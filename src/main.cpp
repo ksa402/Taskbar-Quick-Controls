@@ -15,6 +15,7 @@ namespace {
 
 constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT WM_UPDATE_RESULT = WM_APP + 4;
+constexpr UINT WM_DISPLAY_STATE = WM_APP + 5;
 constexpr UINT_PTR TIMER_REPOSITION = 1;
 constexpr UINT_PTR TIMER_UPDATE_CHECK = 2;
 constexpr UINT_PTR TIMER_REORDER_TIMEOUT = 3;
@@ -163,6 +164,7 @@ void KeepAutostartEntry() {
 struct SliderPopupState {
     ControlKind kind = ControlKind::Volume;
     int monIdx = -1;
+    int wheelAccum = 0;
     HWND label = nullptr;
     HWND slider = nullptr;
     HFONT font = nullptr;
@@ -218,9 +220,11 @@ LRESULT CALLBACK SliderPopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_MOUSEWHEEL:
             if (st) {
-                int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                int step = (delta > 0) ? 5 : -5;
-                controls::Adjust(st->kind, step, st->monIdx);
+                st->wheelAccum += GET_WHEEL_DELTA_WPARAM(wp);  // touchpads send many small deltas
+                int steps = st->wheelAccum / WHEEL_DELTA;
+                if (steps == 0) return 0;
+                st->wheelAccum -= steps * WHEEL_DELTA;
+                controls::Adjust(st->kind, steps * 5, st->monIdx);
                 int val = controls::GetValue(st->kind, st->monIdx);
                 SendMessageW(st->slider, TBM_SETPOS, TRUE, val);
                 SetWindowTextW(st->label, SliderLabelText(st->kind, st->monIdx, val).c_str());
@@ -521,13 +525,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                     kSettingsKey, 1, 3, 12, 3, false);
             }
             return 0;
+        case WM_DISPLAY_STATE:
+            controls::OnDisplayStateChanged();
+            return 0;
         case WM_DISPLAYCHANGE:
-            controls::ReapplyDisplaySettings();
+            controls::ReapplyDisplaySettings(false);
             EnsureWidget();
             return 0;
         case WM_POWERBROADCAST:
             if (wp == PBT_APMRESUMEAUTOMATIC) {
-                controls::ReapplyDisplaySettings();
+                controls::ReapplyDisplaySettings(true);
                 EnsureWidget();
             }
             return TRUE;
@@ -578,7 +585,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         SetAutostart(true);
     }
 
-    controls::Init();
     g_lang = controls::LoadLanguage();
     monitors::Chosen() = monitors::LoadChoice(kSettingsKey);
     widget::SetLanguage(g_lang);
@@ -596,12 +602,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kWndClass, kAppName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_hwnd) {
-        controls::Shutdown();
         CoUninitialize();
         ReleaseMutex(mutex);
         CloseHandle(mutex);
         return 1;
     }
+
+    controls::Init(g_hwnd, WM_DISPLAY_STATE);
 
     g_widgetBackground = LoadBoolSetting(L"WidgetBackground", false);
     widget::SetBackground(g_widgetBackground);

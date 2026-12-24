@@ -13,7 +13,9 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
 - **3 Compact Taskbar Icons**:
   1. **Volume**: Controls system master volume via Windows Core Audio (`IAudioEndpointVolume`), with a **dynamic volume icon** that automatically updates its sound wave arcs (`1–33%`, `34–66%`, `67–100%`) or shows the muted `X` icon at `0%`/muted.
   2. **Brightness (`-90%` to `100%`)**:
-     - `0%` to `100%`: Controls hardware display brightness (laptop internal panels via WMI and external monitors via DDC/CI) with **native Windows HDR support** (automatically adjusts Windows HDR SDR Content Brightness alongside physical backlight so HDR monitors reach full brightness).
+     - `0%` to `100%`: Controls the hardware brightness of each display: laptop panels via WMI and monitors via DDC/CI. Lost or ignored DDC/CI commands are retried and checked.
+     - **HDR**: On an HDR monitor the slider controls the Windows SDR content brightness, while the backlight stays at 100%. A laptop panel keeps using its backlight.
+     - **Displays without a brightness control** (many TVs, adapters, docks and virtual displays) are detected and dimmed in software instead.
      - `-1%` to `-90%`: Automatically activates a click-through, multi-monitor dimming overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) across all connected displays so you can dim the screen far below its hardware minimum.
   3. **Eye Warmth (Screen Color Temperature)**: Smoothly applies a warm amber blue-light filter across all monitors using `SetDeviceGammaRamp`.
 - **Mouse Wheel & Laptop Touchpad Friendly**:

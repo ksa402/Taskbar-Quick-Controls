@@ -22,7 +22,9 @@ struct SlotDef {
 
 namespace controls {
 
-void Init();
+// displayMsg is posted to notifyWnd when a display's HDR mode or brightness support changed; call
+// OnDisplayStateChanged then.
+void Init(HWND notifyWnd, UINT displayMsg);
 void Shutdown();
 
 AppLang LoadLanguage();
@@ -42,6 +44,8 @@ int GetValue(ControlKind kind, int monIdx = -1);
 bool IsMuted();
 void Adjust(ControlKind kind, int delta, int monIdx = -1);
 void SetValue(ControlKind kind, int pct, int monIdx = -1);
-void ReapplyDisplaySettings();
+void OnDisplayStateChanged();
+// Displays were added, removed or changed, or (resumed) the PC woke from sleep.
+void ReapplyDisplaySettings(bool resumed);
 
 }  // namespace controls
