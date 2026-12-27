@@ -1,0 +1,338 @@
+#pragma once
+#include <windows.h>
+#include <dwmapi.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Support for the RustyFiles dock (https://github.com/gelenmedya/rustyfiles), which hides the Windows taskbar and
+// shows floating "islands" (Start and search, apps, clock and tray) at the edge of each screen.
+// Keep this file identical in all the widget projects.
+//
+// The dock has no place for other programs' windows, so on a screen whose taskbar is hidden the widget is a small
+// topmost window of its own in the free room between the islands. The code calls the clock island "the taskbar" of
+// that screen: IsDock() tells the two apart and BarRect() gives the strip to draw in, for both.
+
+namespace dock_host {
+
+struct Island {
+    HWND wnd;
+    RECT glass;   // what is seen, screen px
+    RECT window;  // glass plus a transparent margin
+    HMONITOR mon;
+};
+
+// The process that shows the dock, 0 when it is not running.
+inline DWORD DockPid() {
+    HWND h = FindWindowW(L"RustyfilesDockSystem", nullptr);
+    DWORD pid = 0;
+    if (h) GetWindowThreadProcessId(h, &pid);
+    return pid;
+}
+
+inline bool IsDock(HWND bar) {
+    wchar_t cls[32]{};
+    return bar && GetClassNameW(bar, cls, 32) && wcscmp(cls, L"GPUI::Window") == 0;
+}
+
+// An island is a visible, topmost, never activated window of the dock whose region is a low strip at the top or
+// bottom edge of its screen. The dock's panels and previews are taller or away from the edge.
+inline bool ReadIsland(HWND h, Island& out) {
+    if (!IsWindowVisible(h) || !IsDock(h)) return false;
+    const LONG need = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if ((GetWindowLongW(h, GWL_EXSTYLE) & need) != need) return false;
+    RECT box{};
+    if (!GetWindowRect(h, &out.window) || GetWindowRgnBox(h, &box) <= NULLREGION) return false;
+    out.wnd = h;
+    out.glass = box;
+    OffsetRect(&out.glass, out.window.left, out.window.top);
+    out.mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(out.mon, &mi)) return false;
+    const UINT d = GetDpiForWindow(h);
+    const int dpi = d ? static_cast<int>(d) : 96;
+    const int height = out.glass.bottom - out.glass.top;
+    const int near_ = MulDiv(24, dpi, 96);
+    if (height < MulDiv(16, dpi, 96) || height > MulDiv(150, dpi, 96)) return false;
+    if (out.glass.right - out.glass.left < height / 2) return false;
+    const bool bottom = std::abs(mi.rcMonitor.bottom - out.glass.bottom) <= near_;
+    const bool top = std::abs(out.glass.top - mi.rcMonitor.top) <= near_;
+    return bottom || top;
+}
+
+// The apps island widens under the pointer without its window changing. The narrowest glass seen for a window size is
+// its resting one: the widgets keep to that, or they would jump about whenever the pointer passes over the apps.
+inline void ToRest(Island& i) {
+    static std::vector<Island> seen;
+    seen.erase(std::remove_if(seen.begin(), seen.end(), [](const Island& s) { return !IsWindow(s.wnd); }), seen.end());
+    for (Island& s : seen) {
+        if (s.wnd != i.wnd) continue;
+        if (EqualRect(&s.window, &i.window)) {
+            i.glass.left = std::max(i.glass.left, s.glass.left);
+            i.glass.right = std::min(i.glass.right, s.glass.right);
+        }
+        s = i;
+        return;
+    }
+    seen.push_back(i);
+}
+
+inline ULONGLONG& IslandsReadAt() {
+    static ULONGLONG t = 0;
+    return t;
+}
+
+// Every island on screen, the front one first. One reading serves the widgets of all screens; a change of the dock
+// (see Watch) asks for a new one.
+inline const std::vector<Island>& Islands() {
+    static std::vector<Island> last;
+    const ULONGLONG now = GetTickCount64();
+    if (IslandsReadAt() && now - IslandsReadAt() < 300) return last;
+    IslandsReadAt() = now;
+    struct Ctx { DWORD pid; std::vector<Island> list; } ctx{ DockPid(), {} };
+    if (!ctx.pid) { last.clear(); return last; }
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        Island i{};
+        if (pid == c->pid && ReadIsland(h, i)) c->list.push_back(i);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    for (Island& i : ctx.list) ToRest(i);
+    last = std::move(ctx.list);
+    return last;
+}
+
+// Whether the front program window of a screen fills all of it (a video, a call, a game). The dock leaves its islands
+// over some of them; the widgets go away like a taskbar does.
+inline bool FullScreenOn(HMONITOR mon) {
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    const RECT& m = mi.rcMonitor;
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h) || IsIconic(h) || GetWindow(h, GW_OWNER)) continue;
+        if (GetWindowLongW(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) continue;
+        RECT r{}, seen{};
+        if (!GetWindowRect(h, &r) || !IntersectRect(&seen, &r, &m) || seen.right - seen.left <= 16 ||
+            seen.bottom - seen.top <= 16) continue;
+        DWORD cloaked = 0;  // on another virtual desktop, or a suspended app
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (cloaked) continue;
+        wchar_t cls[32]{};
+        GetClassNameW(h, cls, 32);
+        if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW")) return false;
+        if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd")) continue;
+        // a maximised window reaches past the screen's edges with its frame
+        return EqualRect(&r, &m) != FALSE;
+    }
+    return false;
+}
+
+// The strip a widget lives in: the taskbar's rectangle, or the clock island's row across its whole screen.
+inline bool BarRect(HWND bar, RECT* out) {
+    if (!IsDock(bar)) return GetWindowRect(bar, out) != FALSE;
+    Island i{};
+    MONITORINFO mi{ sizeof(mi) };
+    if (!ReadIsland(bar, i) || !GetMonitorInfoW(i.mon, &mi)) { *out = {}; return false; }
+    *out = { mi.rcMonitor.left, i.glass.top, mi.rcMonitor.right, i.glass.bottom };
+    return true;
+}
+
+// The Windows taskbar of the main screen. The dock can put a hidden window of the same class in front of it, to
+// receive the notification icons: a visible one is preferred.
+inline HWND PrimaryTaskbar() {
+    HWND first = nullptr;
+    for (HWND h = FindWindowExW(nullptr, nullptr, L"Shell_TrayWnd", nullptr); h;
+         h = FindWindowExW(nullptr, h, L"Shell_TrayWnd", nullptr)) {
+        if (IsWindowVisible(h)) return h;
+        if (!first) first = h;
+    }
+    return first;
+}
+
+// Adds the dock of every screen that shows no Windows taskbar to `bars`, a list of (window, is on the main screen).
+inline void AddDocks(std::vector<std::pair<HWND, bool>>& bars) {
+    const auto islands = Islands();
+    if (islands.empty()) return;
+    std::vector<Island> clocks;  // the rightmost island of each screen
+    for (const Island& i : islands) {
+        auto it = std::find_if(clocks.begin(), clocks.end(), [&](const Island& c) { return c.mon == i.mon; });
+        if (it == clocks.end()) clocks.push_back(i);
+        else if (i.glass.left > it->glass.left) *it = i;
+    }
+    for (const Island& c : clocks) {
+        MONITORINFO mi{ sizeof(mi) };
+        GetMonitorInfoW(c.mon, &mi);
+        const RECT& m = mi.rcMonitor;
+        bool taken = false;
+        for (auto it = bars.begin(); it != bars.end();) {
+            if (MonitorFromWindow(it->first, MONITOR_DEFAULTTONEAREST) != c.mon) { ++it; continue; }
+            RECT r{}, seen{};
+            GetWindowRect(it->first, &r);
+            IntersectRect(&seen, &r, &m);
+            // a taskbar that is slid away leaves a line of a few pixels
+            const bool shown = IsWindowVisible(it->first) && std::min(seen.right - seen.left, seen.bottom - seen.top) > 8;
+            if (shown) { taken = true; ++it; }
+            else it = bars.erase(it);
+        }
+        if (!taken) bars.push_back({ c.wnd, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
+    }
+}
+
+// --- The look: RustyFiles writes its theme and colours to look.json for the programs beside it (docs/addons.md there) ---
+
+struct Look {
+    bool known = false;
+    bool light = false;
+    COLORREF card = RGB(32, 32, 32);
+    COLORREF border = RGB(255, 255, 255);
+    int borderAlpha = 28;
+    unsigned revision = 0;  // changes with every new file
+};
+
+inline std::wstring LookPath() {
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"RUSTYFILES_LOOK", buf, MAX_PATH);  // set when RustyFiles starts the program
+    if (n && n < MAX_PATH) return buf;
+    n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    return n && n < MAX_PATH ? std::wstring(buf) + L"\\rustyfiles-addons\\look.json" : L"";
+}
+
+// The text value of a key; the few keys read here appear once in the file.
+inline std::string LookValue(const std::string& json, const char* key) {
+    size_t p = json.find(std::string("\"") + key + "\"");
+    if (p == std::string::npos) return "";
+    p = json.find_first_not_of(" \t\r\n:", p + strlen(key) + 2);
+    if (p == std::string::npos || json[p] != '"') return "";
+    const size_t e = json.find('"', p + 1);
+    return e == std::string::npos ? "" : json.substr(p + 1, e - p - 1);
+}
+
+// "#RRGGBB" or "#RRGGBBAA".
+inline bool LookColor(const std::string& v, COLORREF& color, int& alpha) {
+    if ((v.size() != 7 && v.size() != 9) || v[0] != '#' ||
+        v.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos) return false;
+    const unsigned long n = strtoul(v.substr(1, 6).c_str(), nullptr, 16);
+    color = RGB((n >> 16) & 255, (n >> 8) & 255, n & 255);
+    alpha = v.size() == 9 ? static_cast<int>(strtoul(v.substr(7).c_str(), nullptr, 16)) : 255;
+    return true;
+}
+
+// The look now. The file is looked at once a second at most, and read again only when it has changed.
+inline const Look& CurrentLook() {
+    static Look look;
+    static FILETIME seen{};
+    static ULONGLONG checked = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (checked && now - checked < 900) return look;  // asked with every drawing
+    checked = now;
+    const std::wstring path = LookPath();
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ||
+        CompareFileTime(&fa.ftLastWriteTime, &seen) == 0) return look;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return look;
+    std::string json(16384, '\0');
+    DWORD got = 0;
+    const BOOL ok = ReadFile(f, &json[0], static_cast<DWORD>(json.size()), &got, nullptr);
+    CloseHandle(f);
+    if (!ok) return look;
+    json.resize(got);
+    seen = fa.ftLastWriteTime;
+    const std::string theme = LookValue(json, "theme");
+    if (theme.empty()) return look;
+    Look next;
+    next.known = true;
+    next.light = theme == "light";
+    next.revision = look.revision + 1;
+    int a = 255;
+    if (!LookColor(LookValue(json, "card"), next.card, a)) next.card = next.light ? RGB(243, 243, 243) : RGB(32, 32, 32);
+    if (!LookColor(LookValue(json, "border"), next.border, next.borderAlpha)) {
+        next.border = next.light ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        next.borderAlpha = 28;
+    }
+    look = next;
+    return look;
+}
+
+// The card a widget is drawn on over the desktop, like the islands beside it. `systemLight` counts without look.json.
+inline Look CardLook(bool systemLight) {
+    Look l = CurrentLook();
+    if (!l.known && systemLight) {
+        l.light = true;
+        l.card = RGB(243, 243, 243);
+        l.border = RGB(0, 0, 0);
+    }
+    return l;
+}
+
+constexpr int kCardAlpha = 230;
+constexpr int kCardRadius = 16;  // at 96 dpi, at most half the height
+
+// Draws the card with smooth corners and a one pixel edge. blend(x, y, colour, alpha) puts one pixel.
+template <class Blend>
+void DrawCard(int w, int h, int radius, const Look& l, Blend blend) {
+    const double r = std::min(radius, std::min(w, h) / 2);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const double qx = std::abs(x + 0.5 - w / 2.0) - (w / 2.0 - r), qy = std::abs(y + 0.5 - h / 2.0) - (h / 2.0 - r);
+            const double ox = std::max(qx, 0.0), oy = std::max(qy, 0.0);
+            const double dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0) - r;  // below 0: inside
+            const double fill = std::clamp(0.5 - dist, 0.0, 1.0);
+            const double edge = fill * std::clamp(dist + 1.5, 0.0, 1.0);
+            blend(x, y, l.card, static_cast<int>(kCardAlpha * fill));
+            blend(x, y, l.border, static_cast<int>(l.borderAlpha * edge));
+        }
+}
+
+// --- Following the dock: it hides for full-screen programs, slides away and changes width at any time ---
+
+inline void (*&OnChange())() {
+    static void (*fn)() = nullptr;
+    return fn;
+}
+
+inline UINT_PTR& ChangeTimer() {
+    static UINT_PTR t = 0;
+    return t;
+}
+
+inline void CALLBACK ChangeProc(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG child, DWORD, DWORD) {
+    if (obj != OBJID_WINDOW || child != CHILDID_SELF || !h || ChangeTimer()) return;
+    if (ev != EVENT_SYSTEM_FOREGROUND && ev != EVENT_OBJECT_SHOW && ev != EVENT_OBJECT_HIDE && ev != EVENT_OBJECT_LOCATIONCHANGE) return;
+    if (GetAncestor(h, GA_ROOT) != h) return;
+    // a burst of changes is answered once
+    ChangeTimer() = SetTimer(nullptr, 0, 30, [](HWND, UINT, UINT_PTR id, DWORD) {
+        KillTimer(nullptr, id);
+        ChangeTimer() = 0;
+        IslandsReadAt() = 0;
+        if (OnChange()) OnChange()();
+    });
+}
+
+// Call it regularly from the thread that owns the widget: it starts, moves or ends the watch as the dock comes and goes.
+inline void Watch(void (*fn)()) {
+    static HWINEVENTHOOK hook = nullptr;
+    static HWINEVENTHOOK front = nullptr;  // another program comes to the front: it may fill the screen
+    static DWORD watched = 0;
+    OnChange() = fn;
+    const DWORD pid = DockPid();
+    if (pid == watched && (hook || !pid)) return;
+    if (hook) UnhookWinEvent(hook);
+    if (front) UnhookWinEvent(front);
+    front = pid ? SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ChangeProc, 0, 0,
+                                  WINEVENT_OUTOFCONTEXT)
+                : nullptr;
+    hook = pid ? SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, nullptr, ChangeProc, pid, 0,
+                                 WINEVENT_OUTOFCONTEXT)
+               : nullptr;
+    watched = pid;
+}
+
+}  // namespace dock_host

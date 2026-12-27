@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "dock_host.h"
 
 // One shared order for the four taskbar widgets (Wireless Battery, Adhan, Quick Controls, Audio Switcher).
 // Keep this file identical in all four projects.
@@ -87,11 +88,22 @@ inline int IndexOf(const std::vector<std::wstring>& order, const wchar_t* cls) {
     return static_cast<int>(order.size());
 }
 
+// The next window of a widget class on `taskbar`: a child of the taskbar, or on a dock a window of its own on that screen.
+inline HWND NextWidget(HWND taskbar, HWND after, const wchar_t* cls) {
+    if (!dock_host::IsDock(taskbar)) return FindWindowExW(taskbar, after, cls, nullptr);
+    const HMONITOR mon = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+    HWND h = after;
+    while ((h = FindWindowExW(nullptr, h, cls, nullptr)) != nullptr)
+        if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon) return h;
+    return nullptr;
+}
+
 // Tells the other widgets to re-position now instead of on their next timer tick.
 inline void BroadcastReflow() {
     const DWORD self = GetCurrentProcessId();
     std::vector<HWND> bars;
-    if (HWND p = FindWindowW(L"Shell_TrayWnd", nullptr)) bars.push_back(p);
+    bars.push_back(nullptr);  // the widgets on a dock are top-level windows
+    if (HWND p = dock_host::PrimaryTaskbar()) bars.push_back(p);
     for (HWND s = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); s;
          s = FindWindowExW(nullptr, s, L"Shell_SecondaryTrayWnd", nullptr))
         bars.push_back(s);
@@ -117,12 +129,12 @@ inline std::vector<Docked> DockedSiblings(HWND taskbar, HWND selfWnd, const wcha
     const int barMid = (bar.left + bar.right) / 2;
     for (const wchar_t* cls : kClasses) {
         if (_wcsicmp(cls, selfClass) == 0) continue;
-        for (HWND h = FindWindowExW(taskbar, nullptr, cls, nullptr); h; h = FindWindowExW(taskbar, h, cls, nullptr)) {
+        for (HWND h = NextWidget(taskbar, nullptr, cls); h; h = NextWidget(taskbar, h, cls)) {
             RECT r{};
             if (h == selfWnd || !IsWindowVisible(h) || !GetWindowRect(h, &r)) continue;
             if (r.right <= r.left || r.top >= bar.bottom || r.bottom <= bar.top) continue;
             const int mid = (r.left + r.right) / 2;
-            if (rtl ? mid > barMid : mid < barMid) continue;  // placed at the far end: not in the row
+            if (!dock_host::IsDock(taskbar) && (rtl ? mid > barMid : mid < barMid)) continue;  // placed at the far end: not in the row
             out.push_back({ cls, IndexOf(order, cls), r });
         }
     }
@@ -150,7 +162,7 @@ inline int EdgeAfterPredecessors(HWND taskbar, HWND selfWnd, const wchar_t* self
 // saved and the other widgets are told).
 inline bool ReorderAt(HWND taskbar, HWND selfWnd, const wchar_t* selfClass, POINT cursor) {
     RECT bar{};
-    if (!taskbar || !GetWindowRect(taskbar, &bar) || bar.right - bar.left <= bar.bottom - bar.top) return false;
+    if (!taskbar || !dock_host::BarRect(taskbar, &bar) || bar.right - bar.left <= bar.bottom - bar.top) return false;
     const bool rtl = (GetWindowLongW(taskbar, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
     auto order = LoadOrder();
     auto docked = DockedSiblings(taskbar, selfWnd, selfClass, bar, rtl, order);
@@ -176,6 +188,65 @@ inline bool ReorderAt(HWND taskbar, HWND selfWnd, const wchar_t* selfClass, POIN
     SaveOrder(next);
     BroadcastReflow();
     return true;
+}
+
+// Places a widget on a dock: next to the clock island if there is room before the apps, else in the first other gap
+// between the islands that has room. In each gap the widgets stand in the shared order. Without any room it is hidden.
+inline void PlaceOnDock(HWND dock, HWND wnd, const wchar_t* cls, SIZE size) {
+    RECT bar{};
+    if (!dock_host::BarRect(dock, &bar) || size.cx <= 0) return;
+    const HMONITOR mon = MonitorFromWindow(dock, MONITOR_DEFAULTTONEAREST);
+    const UINT d = GetDpiForWindow(dock);
+    const int gap = MulDiv(6, d ? static_cast<int>(d) : 96, 96);
+
+    std::vector<dock_host::Island> row;
+    HWND lowest = dock;  // the islands are listed front to back
+    for (const auto& i : dock_host::Islands())
+        if (i.mon == mon) { row.push_back(i); lowest = i.wnd; }
+    std::sort(row.begin(), row.end(), [](const auto& a, const auto& b) { return a.glass.left < b.glass.left; });
+
+    struct Gap { int left, right; bool fromRight; };
+    std::vector<Gap> gaps;
+    const int n = dock_host::FullScreenOn(mon) ? 0 : static_cast<int>(row.size());  // full screen: no gap, so hidden
+    for (int i = n - 1; i > 0; i--) gaps.push_back({ row[i - 1].glass.right, row[i].glass.left, i == n - 1 });
+    if (n) {
+        gaps.push_back({ row[n - 1].glass.right, bar.right, false });
+        gaps.push_back({ bar.left, row[0].glass.left, true });
+    }
+
+    const auto order = LoadOrder();
+    const int me = IndexOf(order, cls);
+    const auto docked = DockedSiblings(dock, wnd, cls, bar, false, order);
+    for (const Gap& g : gaps) {
+        int lo = g.left + gap, hi = g.right - gap;
+        for (const auto& s : docked) {
+            if (s.orderIdx >= me || s.r.left < g.left || s.r.right > g.right) continue;
+            if (g.fromRight) hi = std::min<int>(hi, s.r.left - gap);
+            else lo = std::max<int>(lo, s.r.right + gap);
+        }
+        if (hi - lo < size.cx) continue;
+        const int x = g.fromRight ? hi - size.cx : lo;
+        // Right under the islands: above the bar the dock can draw behind them, below its panels.
+        bool stacked = false;
+        for (HWND h = GetWindow(lowest, GW_HWNDNEXT); h && !stacked; h = GetWindow(h, GW_HWNDNEXT)) {
+            if (h == wnd) { stacked = true; break; }
+            wchar_t other[64]{};
+            if (IsWindowVisible(h) && !IsKnownWindow(h) && GetClassNameW(h, other, 64) &&
+                MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon) break;
+        }
+        RECT now{};
+        GetWindowRect(wnd, &now);
+        const RECT want{ x, bar.top, x + size.cx, bar.top + size.cy };
+        const bool moved = !EqualRect(&now, &want) || !IsWindowVisible(wnd);
+        if (moved || !stacked)
+            SetWindowPos(wnd, lowest, x, bar.top, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (moved) BroadcastReflow();
+        return;
+    }
+    if (IsWindowVisible(wnd)) {
+        ShowWindow(wnd, SW_HIDE);
+        BroadcastReflow();
+    }
 }
 
 }  // namespace taskbar_order
