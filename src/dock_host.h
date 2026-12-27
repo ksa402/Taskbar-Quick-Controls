@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -107,6 +108,44 @@ inline const std::vector<Island>& Islands() {
     for (Island& i : ctx.list) ToRest(i);
     last = std::move(ctx.list);
     return last;
+}
+
+// The dock's panels (Start, control centre, calendar) open over the row, above the widgets. An open panel is the active
+// window and is put away as soon as it is not, but one can be left behind: nothing is seen of it, and it takes every
+// click meant for the widget under it. Returns the front one of those that cover `r`, null when there is none.
+inline HWND LeftoverPanelOver(HWND widget, const RECT& r) {
+    static std::map<HWND, ULONGLONG> since;  // per widget: covered by a panel that is not in use
+    struct Ctx { DWORD pid; RECT r; HWND found; } ctx{ DockPid(), r, nullptr };
+    const HWND active = GetForegroundWindow();
+    DWORD activePid = 0;
+    if (active) GetWindowThreadProcessId(active, &activePid);
+    const bool inUse = ctx.pid && activePid == ctx.pid && (GetWindowLongW(active, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    if (ctx.pid && !inUse)
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (pid != c->pid || !IsWindowVisible(h) || !IsDock(h)) return TRUE;
+            const LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+            Island island{};
+            if (!(ex & WS_EX_TOPMOST) || (ex & WS_EX_TRANSPARENT) || ReadIsland(h, island)) return TRUE;
+            RECT w{}, box{}, both{};
+            GetWindowRect(h, &w);
+            if (GetWindowRgnBox(h, &box) > NULLREGION) {
+                OffsetRect(&box, w.left, w.top);
+                w = box;
+            }
+            if (!IntersectRect(&both, &w, &c->r)) return TRUE;
+            c->found = h;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.found) {
+        since.erase(widget);
+        return nullptr;
+    }
+    // a panel that is just opening or closing is given its time
+    const ULONGLONG now = GetTickCount64();
+    return now - since.emplace(widget, now).first->second >= 700 ? ctx.found : nullptr;
 }
 
 // Whether the front program window of a screen fills all of it (a video, a call, a game). The dock leaves its islands

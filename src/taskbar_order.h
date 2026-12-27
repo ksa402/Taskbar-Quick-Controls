@@ -225,18 +225,33 @@ inline void PlaceOnDock(HWND dock, HWND wnd, const wchar_t* cls, SIZE size) {
             else lo = std::max<int>(lo, s.r.right + gap);
         }
         if (hi - lo < size.cx) continue;
-        const int x = g.fromRight ? hi - size.cx : lo;
-        // Right under the islands: above the bar the dock can draw behind them, below its panels.
+        int x = g.fromRight ? hi - size.cx : lo;
+        RECT now{};
+        GetWindowRect(wnd, &now);
+        // It never moves away from under the pointer, where a click would land on the window behind it (unless dragged).
+        POINT at{};
+        if (GetCapture() != wnd && IsWindowVisible(wnd) && now.right - now.left == size.cx && GetCursorPos(&at) && PtInRect(&now, at)) {
+            RECT both{};
+            bool free = true;
+            for (const auto& i : row) free = free && !IntersectRect(&both, &i.glass, &now);
+            for (const auto& s : docked) free = free && !IntersectRect(&both, &s.r, &now);
+            if (free) x = now.left;
+        }
+        // Right under the islands: above the bar the dock can draw behind them, below its panels. Above all of them when
+        // a panel was left behind there.
         bool stacked = false;
+        const RECT want{ x, bar.top, x + size.cx, bar.top + size.cy };
+        if (const HWND panel = dock_host::LeftoverPanelOver(wnd, want)) {
+            stacked = true;
+            for (HWND h = GetWindow(wnd, GW_HWNDPREV); h && stacked; h = GetWindow(h, GW_HWNDPREV)) stacked = h != panel;
+            lowest = HWND_TOPMOST;
+        } else
         for (HWND h = GetWindow(lowest, GW_HWNDNEXT); h && !stacked; h = GetWindow(h, GW_HWNDNEXT)) {
             if (h == wnd) { stacked = true; break; }
             wchar_t other[64]{};
             if (IsWindowVisible(h) && !IsKnownWindow(h) && GetClassNameW(h, other, 64) &&
                 MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon) break;
         }
-        RECT now{};
-        GetWindowRect(wnd, &now);
-        const RECT want{ x, bar.top, x + size.cx, bar.top + size.cy };
         const bool moved = !EqualRect(&now, &want) || !IsWindowVisible(wnd);
         if (moved || !stacked)
             SetWindowPos(wnd, lowest, x, bar.top, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
