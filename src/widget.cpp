@@ -456,7 +456,7 @@ void PaintBar(BarInstance& b) {
 
     if (dock) {
         // over the desktop picture: a card of its own, like the dock's islands
-        dock_host::DrawCard(W, H, px(dock_host::CardLook(g_systemLight).radius), dock_host::CardLook(g_systemLight),
+        dock_host::DrawCard(W, H, px(dock_host::CardLook(g_systemLight).radius), dock_host::CardLook(g_systemLight), dock_glass::Get(b.wnd),
                             [&](int x, int y, COLORREF c, int a) { cv.Blend(x, y, { GetRValue(c), GetGValue(c), GetBValue(c) }, a); });
     } else if (g_background) {
         cv.FillRoundRect(0, px(4), W, H - px(4), px(6),
@@ -492,7 +492,9 @@ void PaintBar(BarInstance& b) {
         b.slotRects[i] = { sx0, 0, sx1, H };
 
         if (b.hoverIdx == i) {
-            cv.FillRoundRect(sx0, px(4), sx1, H - px(4), px(4),
+            // round like the card on the dock, square like the buttons beside it on the taskbar
+            const int hoverR = dock ? dock_host::ItemRadius(px(dock_host::CardLook(g_systemLight).radius), H, px(4), slotW, H - 2 * px(4)) : px(4);
+            cv.FillRoundRect(sx0, px(4), sx1, H - px(4), hoverR,
                              g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }, g_light ? 20 : 26);
         }
 
@@ -557,8 +559,8 @@ bool RepositionBar(BarInstance& b) {
             PaintBar(b);
         }
         const dock_host::Look look = dock_host::CardLook(g_systemLight);
-        dock_glass::Set(b.wnd, look.glass, MulDiv(look.radius, dockDpi, 96));
         taskbar_order::PlaceOnDock(b.taskbar, b.wnd, kClass, b.size);
+        if (dock_glass::Refresh(b.wnd, look.glass, MulDiv(8, dockDpi, 96))) PaintBar(b);
         return true;
     }
     RECT bar{};

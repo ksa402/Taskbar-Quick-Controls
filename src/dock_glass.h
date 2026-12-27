@@ -1,160 +1,143 @@
 #pragma once
 #include <windows.h>
-#include <commctrl.h>
-#include <DispatcherQueue.h>
-#include <windows.ui.composition.interop.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Foundation.Numerics.h>
-#include <winrt/Windows.System.h>
-#include <winrt/Windows.UI.h>
-#include <winrt/Windows.UI.Composition.h>
-#include <winrt/Windows.UI.Composition.Desktop.h>
 #include <algorithm>
+#include <iterator>
 #include <map>
-#pragma comment(lib, "runtimeobject.lib")
+#include <vector>
 
-// Blurred glass behind a widget on the RustyFiles dock. The widget is a layered window, which cannot blur what is behind
-// it with round corners, so a second window right under it shows the blur and follows it wherever it goes.
-// Needs Windows 10 1809; without it Available() is false and the widget draws a denser card instead.
-// Keep this file identical in all the widget projects.
+// The blurred desktop picture under a widget on the RustyFiles dock, which makes its card look like the dock's glass.
+// It is a still picture: read from the desktop's own window when the widget moves or the wallpaper changes, and the same
+// until then. The live blur of Windows is not used, because it takes on the colours of whatever passes behind it and
+// leaves bits of them on screen. Keep this file identical in all the widget projects.
 
 namespace dock_glass {
 
-constexpr const wchar_t* kClass = L"TaskbarWidgetGlass";
+struct Picture {
+    int w = 0, h = 0;
+    std::vector<DWORD> px;   // blurred, 0x00RRGGBB; empty when the desktop cannot be read
+    std::vector<DWORD> raw;  // what it was made from
+    RECT at{};
+    ULONGLONG checked = 0;
 
-namespace wuc = winrt::Windows::UI::Composition;
-
-struct Glass {
-    HWND wnd = nullptr;
-    wuc::Desktop::DesktopWindowTarget target{ nullptr };
-    wuc::ContainerVisual root{ nullptr };
-    wuc::CompositionRoundedRectangleGeometry shape{ nullptr };
-    float radius = 0;
+    // The pixel at x, y; just after the widget grew, the nearest one there is.
+    DWORD At(int x, int y) const { return px[static_cast<size_t>(std::clamp(y, 0, h - 1)) * w + std::clamp(x, 0, w - 1)]; }
 };
 
-inline std::map<HWND, Glass>& All() {
-    static auto* all = new std::map<HWND, Glass>;  // never freed: the compositor may be gone before static objects are
-    return *all;
+inline std::map<HWND, Picture>& All() {
+    static std::map<HWND, Picture> all;
+    return all;
 }
 
-// The compositor of the thread that owns the widgets, null when this Windows has none.
-inline wuc::Compositor& Engine() {
-    struct Kept {  // never freed, see All()
-        winrt::Windows::System::DispatcherQueueController queue{ nullptr };
-        wuc::Compositor compositor{ nullptr };
-    };
-    static Kept* kept = [] {
-        auto* k = new Kept;
-        try {
-            HMODULE dll = LoadLibraryExW(L"CoreMessaging.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto create = dll ? reinterpret_cast<decltype(&CreateDispatcherQueueController)>(
-                                    reinterpret_cast<void*>(GetProcAddress(dll, "CreateDispatcherQueueController")))
-                              : nullptr;
-            if (!create) return k;
-            const DispatcherQueueOptions o{ sizeof(o), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
-            winrt::check_hresult(create(o, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(winrt::put_abi(k->queue))));
-            wuc::Compositor made;
-            made.CreateGeometricClip(made.CreateRoundedRectangleGeometry());  // throws before Windows 10 1809
-            k->compositor = made;
-        } catch (...) {
+inline const Picture* Get(HWND widget) {
+    auto it = All().find(widget);
+    return it == All().end() || it->second.px.empty() ? nullptr : &it->second;
+}
+
+// The window the wallpaper is drawn in: the one without the desktop icons when Windows (or a live wallpaper) split them.
+inline HWND DesktopWindow() {
+    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"WorkerW", nullptr)) != nullptr;) {
+        RECT r{};
+        if (IsWindowVisible(h) && !FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr) && GetWindowRect(h, &r) &&
+            r.right - r.left >= GetSystemMetrics(SM_CXVIRTUALSCREEN) && r.bottom - r.top >= GetSystemMetrics(SM_CYVIRTUALSCREEN))
+            return h;
+    }
+    return FindWindowW(L"Progman", nullptr);
+}
+
+inline std::vector<DWORD> ReadDesktop(const RECT& r) {
+    const HWND desk = DesktopWindow();
+    RECT o{};
+    if (!desk || !GetWindowRect(desk, &o)) return {};
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    std::vector<DWORD> out;
+    HDC from = GetDCEx(desk, nullptr, DCX_WINDOW | DCX_CACHE);
+    if (!from) return out;
+    HDC mem = CreateCompatibleDC(from);
+    BITMAPINFO bi{};
+    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB };
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        if (BitBlt(mem, 0, 0, w, h, from, r.left - o.left, r.top - o.top, SRCCOPY)) {
+            GdiFlush();
+            const DWORD* p = static_cast<const DWORD*>(bits);
+            out.assign(p, p + static_cast<size_t>(w) * h);
+            for (DWORD& c : out) c &= 0xFFFFFF;
+            // nothing but black is what a window that cannot be read gives; over a black wallpaper no picture looks the same
+            if (std::all_of(out.begin(), out.end(), [](DWORD c) { return c == 0; })) out.clear();
         }
-        return k;
-    }();
-    return kept->compositor;
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem);
+    ReleaseDC(desk, from);
+    return out;
 }
 
-inline bool Available() { return Engine() != nullptr; }
-
-inline void Remove(HWND widget) {
-    auto it = All().find(widget);
-    if (it == All().end()) return;
-    const HWND wnd = it->second.wnd;
-    All().erase(it);
-    DestroyWindow(wnd);
-}
-
-inline void Follow(HWND widget) {
-    auto it = All().find(widget);
-    if (it == All().end()) return;
-    const Glass& g = it->second;
-    if (!IsWindowVisible(widget)) {
-        ShowWindow(g.wnd, SW_HIDE);
-        return;
-    }
-    RECT r{};
-    GetWindowRect(widget, &r);
-    const float w = static_cast<float>(r.right - r.left), h = static_cast<float>(r.bottom - r.top);
-    try {
-        const float round = std::min(g.radius, std::min(w, h) / 2);
-        g.root.Size({ w, h });
-        g.shape.Size({ w, h });
-        g.shape.CornerRadius({ round, round });
-    } catch (...) {
-    }
-    SetWindowPos(g.wnd, widget, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-}
-
-inline LRESULT CALLBACK WidgetProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
-    if (m == WM_NCDESTROY) {
-        RemoveWindowSubclass(h, WidgetProc, id);
-        Remove(h);
-    }
-    const LRESULT r = DefSubclassProc(h, m, w, l);
-    if (m == WM_WINDOWPOSCHANGED) Follow(h);
-    return r;
-}
-
-// Puts glass with this corner radius (screen px) under the widget, or takes it away. Call it as often as you like.
-inline void Set(HWND widget, bool on, int radius) {
-    auto it = All().find(widget);
-    if (!on || !Available()) {
-        Remove(widget);
-        return;
-    }
-    if (it != All().end()) {
-        if (it->second.radius != static_cast<float>(radius)) {
-            it->second.radius = static_cast<float>(radius);
-            Follow(widget);
+// One pass of a box blur along lines of n pixels that are `step` apart; the ends are continued.
+inline void BlurLines(std::vector<DWORD>& px, int lines, int lineStep, int n, int step, int r) {
+    std::vector<DWORD> in(n);
+    const int size = 2 * r + 1;
+    for (int k = 0; k < lines; k++) {
+        DWORD* p = px.data() + static_cast<size_t>(k) * lineStep;
+        for (int i = 0; i < n; i++) in[i] = p[static_cast<size_t>(i) * step];
+        int sr = 0, sg = 0, sb = 0;
+        auto add = [&](int i, int sign) {
+            const DWORD c = in[std::clamp(i, 0, n - 1)];
+            sr += sign * static_cast<int>(c >> 16 & 255);
+            sg += sign * static_cast<int>(c >> 8 & 255);
+            sb += sign * static_cast<int>(c & 255);
+        };
+        for (int i = -r; i <= r; i++) add(i, 1);
+        for (int i = 0; i < n; i++) {
+            p[static_cast<size_t>(i) * step] = static_cast<DWORD>((sr + r) / size) << 16 |
+                                               static_cast<DWORD>((sg + r) / size) << 8 | static_cast<DWORD>((sb + r) / size);
+            add(i + r + 1, 1);
+            add(i - r, -1);
         }
-        return;
     }
-    static const ATOM cls = [] {
-        WNDCLASSW c{};
-        c.lpfnWndProc = DefWindowProcW;
-        c.hInstance = GetModuleHandleW(nullptr);
-        c.lpszClassName = kClass;
-        return RegisterClassW(&c);
-    }();
-    if (!cls) return;
-    Glass g;
-    g.radius = static_cast<float>(radius);
-    g.wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
-                            kClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!g.wnd) return;
-    // lets the window use the picture behind it (ACCENT_ENABLE_HOSTBACKDROP)
-    struct Accent { int state, flags; DWORD color; int animation; } accent{ 5, 0, 0, 0 };
-    struct Data { int kind; void* data; SIZE_T size; } data{ 19, &accent, sizeof(accent) };
-    if (auto set = reinterpret_cast<BOOL(WINAPI*)(HWND, Data*)>(reinterpret_cast<void*>(
-            GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute")))) set(g.wnd, &data);
-    try {
-        wuc::Compositor& c = Engine();
-        winrt::check_hresult(c.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>()->CreateDesktopWindowTarget(
-            g.wnd, FALSE, reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(winrt::put_abi(g.target))));
-        g.root = c.CreateContainerVisual();
-        g.shape = c.CreateRoundedRectangleGeometry();
-        g.root.Clip(c.CreateGeometricClip(g.shape));
-        auto blur = c.CreateSpriteVisual();
-        blur.RelativeSizeAdjustment({ 1, 1 });
-        blur.Brush(c.CreateHostBackdropBrush());
-        g.root.Children().InsertAtTop(blur);
-        g.target.Root(g.root);
-    } catch (...) {
-        DestroyWindow(g.wnd);
-        return;
+}
+
+// Looks at the desktop under the widget again where that is due; `radius` is the strength of the blur in pixels.
+// True when the picture is another one now and the widget has to be drawn. Call it whenever the widget was placed.
+inline bool Refresh(HWND widget, bool on, int radius) {
+    for (auto it = All().begin(); it != All().end();) it = IsWindow(it->first) ? std::next(it) : All().erase(it);
+    if (!on) return All().erase(widget) > 0;
+    RECT at{};
+    if (!IsWindowVisible(widget) || !GetWindowRect(widget, &at) || IsRectEmpty(&at)) return false;
+    Picture& pic = All()[widget];
+    const ULONGLONG now = GetTickCount64();
+    const bool moved = !EqualRect(&at, &pic.at);
+    if (!moved && now - pic.checked < 2000) return false;
+    pic.checked = now;
+
+    // the blur takes in what lies around the widget, on its own screen
+    MONITORINFO mi{ sizeof(mi) };
+    RECT r = at;
+    InflateRect(&r, radius * 3, radius * 3);
+    if (GetMonitorInfoW(MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST), &mi)) IntersectRect(&r, &r, &mi.rcMonitor);
+    UnionRect(&r, &r, &at);
+    std::vector<DWORD> raw = ReadDesktop(r);
+    if (!moved && raw == pic.raw) return false;
+    const bool had = !pic.px.empty();
+    pic.at = at;
+    pic.raw = raw;
+    pic.w = at.right - at.left;
+    pic.h = at.bottom - at.top;
+    pic.px.clear();
+    if (raw.empty()) return had;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    for (int pass = 0; pass < 3; pass++) {
+        BlurLines(raw, h, w, w, 1, radius);
+        BlurLines(raw, w, 1, h, w, radius);
     }
-    All()[widget] = g;
-    SetWindowSubclass(widget, WidgetProc, 1, 0);
-    Follow(widget);
+    pic.px.reserve(static_cast<size_t>(pic.w) * pic.h);
+    for (int y = 0; y < pic.h; y++) {
+        const auto row = raw.begin() + static_cast<ptrdiff_t>(y + at.top - r.top) * w + (at.left - r.left);
+        pic.px.insert(pic.px.end(), row, row + pic.w);
+    }
+    return true;
 }
 
 }  // namespace dock_glass

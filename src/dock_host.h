@@ -276,7 +276,7 @@ inline Look CardLook(bool systemLight) {
     l.light = systemLight;
     l.radius = s.radius;
     l.revision = s.revision;
-    l.glass = !s.solid && dock_glass::Available();
+    l.glass = !s.solid;
     if (l.light) {
         l.card = RGB(245, 245, 247);
         l.border = RGB(0, 0, 0);
@@ -285,7 +285,7 @@ inline Look CardLook(bool systemLight) {
     double a;
     const double t = s.opacity / 100.0;
     if (s.solid) a = s.opacity < 0 ? 1.0 : t;
-    else if (s.opacity < 0) a = !l.glass ? (l.light ? 0.78 : 0.72) : (l.light ? 0.70 : 0.28);
+    else if (s.opacity < 0) a = l.light ? 0.70 : 0.28;
     else if (l.light) a = t <= 0.5 ? t * 1.40 : 0.70 + (t - 0.5) * 0.44;
     else a = t <= 0.5 ? 1.0 - (1.0 - t * 0.40) * (1.0 - t * 0.20)
                       : 1.0 - (0.80 - (t - 0.5) * 0.50) * (0.90 - (t - 0.5) * 0.90);
@@ -293,9 +293,23 @@ inline Look CardLook(bool systemLight) {
     return l;
 }
 
-// Draws the card with smooth corners and a one pixel edge. blend(x, y, colour, alpha) puts one pixel.
+// The colour of the card at a pixel with the desktop picture showing through it.
+inline COLORREF Through(const dock_glass::Picture& behind, int x, int y, const Look& l) {
+    const DWORD p = behind.At(x, y);
+    auto mix = [&](int under, int over) { return (under * (255 - l.cardAlpha) + over * l.cardAlpha + 127) / 255; };
+    return RGB(mix(p >> 16 & 255, GetRValue(l.card)), mix(p >> 8 & 255, GetGValue(l.card)), mix(p & 255, GetBValue(l.card)));
+}
+
+// The corner radius of an item inside the card (all in screen px): it runs along the card's own corner.
+inline int ItemRadius(int cardRadius, int cardHeight, int inset, int itemW, int itemH) {
+    const int r = std::min(cardRadius, cardHeight / 2) - inset;
+    return std::clamp(r, 0, std::min(itemW, itemH) / 2);
+}
+
+// Draws the card with smooth corners and a one pixel edge, see-through where there is no picture to put `behind` it.
+// blend(x, y, colour, alpha) puts one pixel.
 template <class Blend>
-void DrawCard(int w, int h, int radius, const Look& l, Blend blend) {
+void DrawCard(int w, int h, int radius, const Look& l, const dock_glass::Picture* behind, Blend blend) {
     const double r = std::min(radius, std::min(w, h) / 2);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
@@ -304,7 +318,8 @@ void DrawCard(int w, int h, int radius, const Look& l, Blend blend) {
             const double dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0) - r;  // below 0: inside
             const double fill = std::clamp(0.5 - dist, 0.0, 1.0);
             const double edge = fill * std::clamp(dist + 1.5, 0.0, 1.0);
-            blend(x, y, l.card, static_cast<int>(l.cardAlpha * fill));
+            if (behind) blend(x, y, Through(*behind, x, y, l), static_cast<int>(255 * fill));
+            else blend(x, y, l.card, static_cast<int>(l.cardAlpha * fill));
             blend(x, y, l.border, static_cast<int>(l.borderAlpha * edge));
         }
 }
@@ -314,7 +329,7 @@ inline void ClipToCard(std::vector<DWORD>& px, int w, int h, int radius) {
     Look solid;
     solid.cardAlpha = 255;
     solid.borderAlpha = 0;
-    DrawCard(w, h, radius, solid, [&](int x, int y, COLORREF c, int a) {
+    DrawCard(w, h, radius, solid, nullptr, [&](int x, int y, COLORREF c, int a) {
         if (c != solid.card || a >= 255) return;
         DWORD& p = px[static_cast<size_t>(y) * w + x];
         DWORD out = 0;
