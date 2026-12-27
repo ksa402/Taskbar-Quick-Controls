@@ -1,37 +1,49 @@
 # Tag vX.Y.Z -> quickcontrols-X.Y.Z-x64.zip on that tag's release: the package RustyFiles' add-on list points at.
-# Every push and pull request is built too, without a release.
+# Every push and pull request is built and packed too, without a release. Run by hand it adds the package to a release
+# that is already there.
 name: addon
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to build, such as v1.2.3
+        required: true
 permissions:
   contents: write
+env:
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Build
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           call build.bat
       - name: Package
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
-          $v = "${{ github.ref_name }}".TrimStart("v")
           $built = (Get-Item QuickControls.exe).VersionInfo
-          $fileVersion = "$($built.FileMajorPart).$($built.FileMinorPart).$($built.FileBuildPart)"
-          if ($fileVersion -ne $v) { throw "tag v$v does not match the program's version $fileVersion" }
-          Copy-Item QuickControls.exe quickcontrols.exe
+          $v = "$($built.FileMajorPart).$($built.FileMinorPart).$($built.FileBuildPart)"
+          if ($env:TAG -and $env:TAG -ne "v$v") { throw "tag $env:TAG does not match the program's version $v" }
+          # in a folder of its own: the two names differ only in case, which is the same file on Windows
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item QuickControls.exe package/quickcontrols.exe
+          Copy-Item LICENSE package/LICENSE
           $zip = "quickcontrols-$v-x64.zip"
-          Compress-Archive -Path quickcontrols.exe, LICENSE -DestinationPath $zip
+          Compress-Archive -Path package/* -DestinationPath $zip
           "sha256: $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())`nsize: $((Get-Item $zip).Length)" >> $env:GITHUB_STEP_SUMMARY
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.TAG != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           files: quickcontrols-*-x64.zip
