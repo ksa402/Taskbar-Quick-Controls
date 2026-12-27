@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "dock_glass.h"
 
 // Support for the RustyFiles dock (https://github.com/gelenmedya/rustyfiles), which hides the Windows taskbar and
 // shows floating "islands" (Start and search, apps, clock and tray) at the edge of each screen.
@@ -184,96 +185,113 @@ inline void AddDocks(std::vector<std::pair<HWND, bool>>& bars) {
     }
 }
 
-// --- The look: RustyFiles writes its theme and colours to look.json for the programs beside it (docs/addons.md there) ---
+// --- The look: the islands are glass over the desktop picture, whatever theme RustyFiles' own windows have, so the
+// widgets follow the settings of the dock itself (settings.toml; look.json tells only the theme of the windows) ---
 
 struct Look {
-    bool known = false;
     bool light = false;
-    COLORREF card = RGB(32, 32, 32);
+    bool glass = true;    // blurred glass; false: the dock's "Solid background"
+    COLORREF card = RGB(28, 28, 30);
+    int cardAlpha = 71;
     COLORREF border = RGB(255, 255, 255);
-    int borderAlpha = 28;
+    int borderAlpha = 36;
+    int radius = 24;      // at 96 dpi, at most half the height
     unsigned revision = 0;  // changes with every new file
 };
 
-inline std::wstring LookPath() {
+struct DockSettings {
+    bool solid = false;
+    int opacity = -1;  // 0 to 100, -1: not set
+    int radius = 24;
+    unsigned revision = 0;
+};
+
+// The value of a key at the start of a line, "" when it is not there.
+inline std::string SettingValue(const std::string& toml, const char* key) {
+    const std::string head = std::string("\n") + key;
+    size_t p = toml.find(head);
+    while (p != std::string::npos) {
+        size_t v = toml.find_first_not_of(" \t", p + head.size());
+        if (v != std::string::npos && toml[v] == '=') {
+            v = toml.find_first_not_of(" \t", v + 1);
+            if (v == std::string::npos) return "";
+            return toml.substr(v, toml.find_first_of(" \t\r\n#", v) - v);
+        }
+        p = toml.find(head, p + 1);
+    }
+    return "";
+}
+
+inline int SettingNumber(const std::string& v, int lo, int hi, int def) {
+    if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) return def;
+    return static_cast<int>(std::clamp<long>(strtol(v.c_str(), nullptr, 10), lo, hi));
+}
+
+inline std::wstring SettingsPath() {
     wchar_t buf[MAX_PATH]{};
-    DWORD n = GetEnvironmentVariableW(L"RUSTYFILES_LOOK", buf, MAX_PATH);  // set when RustyFiles starts the program
-    if (n && n < MAX_PATH) return buf;
-    n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    return n && n < MAX_PATH ? std::wstring(buf) + L"\\rustyfiles-addons\\look.json" : L"";
+    DWORD n = GetEnvironmentVariableW(L"RUSTYFILES_CONFIG_DIR", buf, MAX_PATH);
+    if (n && n < MAX_PATH) return std::wstring(buf) + L"\\settings.toml";
+    n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+    return n && n < MAX_PATH ? std::wstring(buf) + L"\\rustyfiles\\settings.toml" : L"";
 }
 
-// The text value of a key; the few keys read here appear once in the file.
-inline std::string LookValue(const std::string& json, const char* key) {
-    size_t p = json.find(std::string("\"") + key + "\"");
-    if (p == std::string::npos) return "";
-    p = json.find_first_not_of(" \t\r\n:", p + strlen(key) + 2);
-    if (p == std::string::npos || json[p] != '"') return "";
-    const size_t e = json.find('"', p + 1);
-    return e == std::string::npos ? "" : json.substr(p + 1, e - p - 1);
-}
-
-// "#RRGGBB" or "#RRGGBBAA".
-inline bool LookColor(const std::string& v, COLORREF& color, int& alpha) {
-    if ((v.size() != 7 && v.size() != 9) || v[0] != '#' ||
-        v.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos) return false;
-    const unsigned long n = strtoul(v.substr(1, 6).c_str(), nullptr, 16);
-    color = RGB((n >> 16) & 255, (n >> 8) & 255, n & 255);
-    alpha = v.size() == 9 ? static_cast<int>(strtoul(v.substr(7).c_str(), nullptr, 16)) : 255;
-    return true;
-}
-
-// The look now. The file is looked at once a second at most, and read again only when it has changed.
-inline const Look& CurrentLook() {
-    static Look look;
+// The dock's settings now. The file is looked at once a second at most, and read again only when it has changed.
+inline const DockSettings& CurrentSettings() {
+    static DockSettings set;
     static FILETIME seen{};
     static ULONGLONG checked = 0;
     const ULONGLONG now = GetTickCount64();
-    if (checked && now - checked < 900) return look;  // asked with every drawing
+    if (checked && now - checked < 900) return set;  // asked with every drawing
     checked = now;
-    const std::wstring path = LookPath();
+    const std::wstring path = SettingsPath();
     WIN32_FILE_ATTRIBUTE_DATA fa{};
     if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ||
-        CompareFileTime(&fa.ftLastWriteTime, &seen) == 0) return look;
+        CompareFileTime(&fa.ftLastWriteTime, &seen) == 0) return set;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return look;
-    std::string json(16384, '\0');
+    if (f == INVALID_HANDLE_VALUE) return set;
+    std::string toml(1 << 20, '\0');
     DWORD got = 0;
-    const BOOL ok = ReadFile(f, &json[0], static_cast<DWORD>(json.size()), &got, nullptr);
+    const BOOL ok = ReadFile(f, &toml[0], static_cast<DWORD>(toml.size()), &got, nullptr);
     CloseHandle(f);
-    if (!ok) return look;
-    json.resize(got);
+    if (!ok || !got) return set;
+    toml.resize(got);
+    toml.insert(0, 1, '\n');
     seen = fa.ftLastWriteTime;
-    const std::string theme = LookValue(json, "theme");
-    if (theme.empty()) return look;
-    Look next;
-    next.known = true;
-    next.light = theme == "light";
-    next.revision = look.revision + 1;
-    int a = 255;
-    if (!LookColor(LookValue(json, "card"), next.card, a)) next.card = next.light ? RGB(243, 243, 243) : RGB(32, 32, 32);
-    if (!LookColor(LookValue(json, "border"), next.border, next.borderAlpha)) {
-        next.border = next.light ? RGB(0, 0, 0) : RGB(255, 255, 255);
-        next.borderAlpha = 28;
-    }
-    look = next;
-    return look;
+    DockSettings next;
+    next.solid = SettingValue(toml, "dock_opaque") == "true" || SettingValue(toml, "dock_performance") == "true";
+    next.opacity = SettingNumber(SettingValue(toml, "dock_opacity"), 0, 100, -1);
+    next.radius = SettingNumber(SettingValue(toml, "dock_corner_radius"), 0, 32, 24);
+    next.revision = set.revision;
+    if (next.solid != set.solid || next.opacity != set.opacity || next.radius != set.radius) next.revision++;
+    set = next;
+    return set;
 }
 
-// The card a widget is drawn on over the desktop, like the islands beside it. `systemLight` counts without look.json.
+// The card a widget is drawn on over the desktop, like the islands beside it. The numbers are those of the dock's glass:
+// how much of the picture behind it is left at each opacity, 50 being its own default.
 inline Look CardLook(bool systemLight) {
-    Look l = CurrentLook();
-    if (!l.known && systemLight) {
-        l.light = true;
-        l.card = RGB(243, 243, 243);
+    const DockSettings& s = CurrentSettings();
+    Look l;
+    l.light = systemLight;
+    l.radius = s.radius;
+    l.revision = s.revision;
+    l.glass = !s.solid && dock_glass::Available();
+    if (l.light) {
+        l.card = RGB(245, 245, 247);
         l.border = RGB(0, 0, 0);
+        l.borderAlpha = 28;
     }
+    double a;
+    const double t = s.opacity / 100.0;
+    if (s.solid) a = s.opacity < 0 ? 1.0 : t;
+    else if (s.opacity < 0) a = !l.glass ? (l.light ? 0.78 : 0.72) : (l.light ? 0.70 : 0.28);
+    else if (l.light) a = t <= 0.5 ? t * 1.40 : 0.70 + (t - 0.5) * 0.44;
+    else a = t <= 0.5 ? 1.0 - (1.0 - t * 0.40) * (1.0 - t * 0.20)
+                      : 1.0 - (0.80 - (t - 0.5) * 0.50) * (0.90 - (t - 0.5) * 0.90);
+    l.cardAlpha = static_cast<int>(a * 255.0 + 0.5);
     return l;
 }
-
-constexpr int kCardAlpha = 230;
-constexpr int kCardRadius = 16;  // at 96 dpi, at most half the height
 
 // Draws the card with smooth corners and a one pixel edge. blend(x, y, colour, alpha) puts one pixel.
 template <class Blend>
@@ -286,9 +304,23 @@ void DrawCard(int w, int h, int radius, const Look& l, Blend blend) {
             const double dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0) - r;  // below 0: inside
             const double fill = std::clamp(0.5 - dist, 0.0, 1.0);
             const double edge = fill * std::clamp(dist + 1.5, 0.0, 1.0);
-            blend(x, y, l.card, static_cast<int>(kCardAlpha * fill));
+            blend(x, y, l.card, static_cast<int>(l.cardAlpha * fill));
             blend(x, y, l.border, static_cast<int>(l.borderAlpha * edge));
         }
+}
+
+// Cuts what was drawn on the card (premultiplied pixels) to the card's own shape.
+inline void ClipToCard(std::vector<DWORD>& px, int w, int h, int radius) {
+    Look solid;
+    solid.cardAlpha = 255;
+    solid.borderAlpha = 0;
+    DrawCard(w, h, radius, solid, [&](int x, int y, COLORREF c, int a) {
+        if (c != solid.card || a >= 255) return;
+        DWORD& p = px[static_cast<size_t>(y) * w + x];
+        DWORD out = 0;
+        for (int i = 0; i < 32; i += 8) out |= ((p >> i & 255) * a / 255) << i;
+        p = out;
+    });
 }
 
 // --- Following the dock: it hides for full-screen programs, slides away and changes width at any time ---

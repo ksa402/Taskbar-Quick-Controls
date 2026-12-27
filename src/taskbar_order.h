@@ -232,6 +232,7 @@ inline void PlaceOnDock(HWND dock, HWND wnd, const wchar_t* cls, SIZE size) {
             if (h == wnd) { stacked = true; break; }
             wchar_t other[64]{};
             if (IsWindowVisible(h) && !IsKnownWindow(h) && GetClassNameW(h, other, 64) &&
+                wcscmp(other, dock_glass::kClass) != 0 &&
                 MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon) break;
         }
         RECT now{};

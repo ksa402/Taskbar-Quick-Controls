@@ -456,7 +456,7 @@ void PaintBar(BarInstance& b) {
 
     if (dock) {
         // over the desktop picture: a card of its own, like the dock's islands
-        dock_host::DrawCard(W, H, px(dock_host::kCardRadius), dock_host::CardLook(g_systemLight),
+        dock_host::DrawCard(W, H, px(dock_host::CardLook(g_systemLight).radius), dock_host::CardLook(g_systemLight),
                             [&](int x, int y, COLORREF c, int a) { cv.Blend(x, y, { GetRValue(c), GetGValue(c), GetBValue(c) }, a); });
     } else if (g_background) {
         cv.FillRoundRect(0, px(4), W, H - px(4), px(6),
@@ -524,6 +524,8 @@ void PaintBar(BarInstance& b) {
                 if (dx * dx + dy * dy <= r * r) cv.Blend(cx + dx, cy + dy, dotCol, 240);
     }
 
+    if (dock) dock_host::ClipToCard(cv.px, W, H, px(dock_host::CardLook(g_systemLight).radius));
+
     HDC screen = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(screen);
     BITMAPINFO bi{};
@@ -554,6 +556,8 @@ bool RepositionBar(BarInstance& b) {
             b.lastDpi = dockDpi;
             PaintBar(b);
         }
+        const dock_host::Look look = dock_host::CardLook(g_systemLight);
+        dock_glass::Set(b.wnd, look.glass, MulDiv(look.radius, dockDpi, 96));
         taskbar_order::PlaceOnDock(b.taskbar, b.wnd, kClass, b.size);
         return true;
     }

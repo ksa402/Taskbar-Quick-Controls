@@ -10,7 +10,7 @@ A lightweight, native Win32 C++ taskbar widget for Windows 10 & Windows 11 provi
 
 ## Features
 
-- **RustyFiles Dock**: When the [RustyFiles](https://github.com/gelenmedya/rustyfiles) dock replaces the Windows taskbar, the widget stands beside its clock island, in its theme and colours, and returns to the taskbar when the dock closes (bottom and top docks).
+- **RustyFiles Dock**: When the [RustyFiles](https://github.com/gelenmedya/rustyfiles) dock replaces the Windows taskbar, the widget stands beside its clock island, on the same see-through blurred glass, and returns to the taskbar when the dock closes (bottom and top docks).
 - **3 Compact Taskbar Icons**:
   1. **Volume**: Controls system master volume via Windows Core Audio (`IAudioEndpointVolume`), with a **dynamic volume icon** that automatically updates its sound wave arcs (`1–33%`, `34–66%`, `67–100%`) or shows the muted `X` icon at `0%`/muted.
   2. **Brightness (`-90%` to `100%`)**:
