@@ -552,7 +552,10 @@ bool RepositionBar(BarInstance& b) {
     if (!b.wnd || !IsWindow(b.wnd) || !b.taskbar || !IsWindow(b.taskbar)) return false;
     if (dock_host::IsDock(b.taskbar)) {
         RECT strip{};
-        if (!dock_host::BarRect(b.taskbar, &strip)) return false;
+        if (!dock_host::BarRect(b.taskbar, &strip)) {  // the islands are hidden: so is the widget, until they are back
+            if (IsWindowVisible(b.wnd)) ShowWindow(b.wnd, SW_HIDE);
+            return true;
+        }
         const int dockDpi = DpiFor(b.taskbar);
         if (dockDpi != b.lastDpi || b.size.cy != strip.bottom - strip.top) {
             b.lastDpi = dockDpi;

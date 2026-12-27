@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <string>
 #include <utility>
@@ -195,32 +196,68 @@ inline HWND PrimaryTaskbar() {
     return first;
 }
 
-// Adds the dock of every screen that shows no Windows taskbar to `bars`, a list of (window, is on the main screen).
+// Replaces the taskbar of every screen that has a dock by that dock in `bars`, a list of (window, is on the main screen).
+//
+// While the dock runs, Explorer's taskbar hides itself and slides in now and then, most of all when the dock starts. A
+// widget that went there and back every time kept the taskbar moving with its own coming and going. So a screen that had
+// a dock keeps it, also while the islands are hidden, until the taskbar has really been on screen for a while without it.
 inline void AddDocks(std::vector<std::pair<HWND, bool>>& bars) {
-    const auto islands = Islands();
-    if (islands.empty()) return;
+    struct Screen {
+        HMONITOR mon;
+        HWND clock;             // the rightmost island, null as long as none was seen
+        ULONGLONG since;        // when the screen was first looked at
+        ULONGLONG barSince;     // since when its taskbar is on screen, 0: it is not
+        bool docked;            // islands on it now
+    };
+    static std::vector<Screen> screens;
+    static DWORD dock = 0;
+    const DWORD pid = DockPid();
+    if (pid != dock) screens.clear();
+    dock = pid;
+    if (!pid) return;
+    const ULONGLONG now = GetTickCount64();
+
     std::vector<Island> clocks;  // the rightmost island of each screen
-    for (const Island& i : islands) {
-        auto it = std::find_if(clocks.begin(), clocks.end(), [&](const Island& c) { return c.mon == i.mon; });
+    for (const Island& i : Islands()) {
+        auto it = std::find_if(clocks.begin(), clocks.end(), [&](const Island& k) { return k.mon == i.mon; });
         if (it == clocks.end()) clocks.push_back(i);
         else if (i.glass.left > it->glass.left) *it = i;
     }
-    for (const Island& c : clocks) {
+    auto screenOf = [&](HMONITOR mon) -> Screen& {
+        for (Screen& s : screens)
+            if (s.mon == mon) return s;
+        screens.push_back({ mon, nullptr, now, 0, false });
+        return screens.back();
+    };
+    for (Screen& s : screens) {
+        s.docked = false;
+        if (s.clock && MonitorFromWindow(s.clock, MONITOR_DEFAULTTONULL) != s.mon) s.clock = nullptr;  // gone, or on another screen
+    }
+    for (const Island& k : clocks) {
+        Screen& s = screenOf(k.mon);
+        s.clock = k.wnd;
+        s.docked = true;
+    }
+
+    for (auto it = bars.begin(); it != bars.end();) {
+        Screen& s = screenOf(MonitorFromWindow(it->first, MONITOR_DEFAULTTONEAREST));
         MONITORINFO mi{ sizeof(mi) };
-        GetMonitorInfoW(c.mon, &mi);
-        const RECT& m = mi.rcMonitor;
-        bool taken = false;
-        for (auto it = bars.begin(); it != bars.end();) {
-            if (MonitorFromWindow(it->first, MONITOR_DEFAULTTONEAREST) != c.mon) { ++it; continue; }
-            RECT r{}, seen{};
-            GetWindowRect(it->first, &r);
-            IntersectRect(&seen, &r, &m);
-            // a taskbar that is slid away leaves a line of a few pixels
-            const bool shown = IsWindowVisible(it->first) && std::min(seen.right - seen.left, seen.bottom - seen.top) > 8;
-            if (shown) { taken = true; ++it; }
-            else it = bars.erase(it);
-        }
-        if (!taken) bars.push_back({ c.wnd, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
+        RECT r{}, seen{};
+        GetWindowRect(it->first, &r);
+        if (GetMonitorInfoW(s.mon, &mi)) IntersectRect(&seen, &r, &mi.rcMonitor);
+        // a taskbar that is slid away leaves a line of a few pixels
+        const bool shown = IsWindowVisible(it->first) && std::min(seen.right - seen.left, seen.bottom - seen.top) > 8;
+        if (!shown) s.barSince = 0;
+        else if (!s.barSince) s.barSince = now;
+        const bool stays = shown && now - s.barSince >= 3000;
+        if (!s.docked && stays) s.clock = nullptr;  // the dock was turned off here
+        // no island yet: the dock may be starting
+        const bool keep = !s.docked && !s.clock && (stays || now - s.since >= 15000);
+        it = keep ? std::next(it) : bars.erase(it);
+    }
+    for (const Screen& s : screens) {
+        MONITORINFO mi{ sizeof(mi) };
+        if (s.clock && GetMonitorInfoW(s.mon, &mi)) bars.push_back({ s.clock, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
     }
 }
 
