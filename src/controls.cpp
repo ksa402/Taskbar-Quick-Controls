@@ -538,6 +538,12 @@ void ApplyOverlayToRect(HWND& wnd, const RECT& rc, int dimPct) {
 
     if (wnd) {
         SetLayeredWindowAttributes(wnd, 0, alpha, LWA_ALPHA);
+        // The dimming is for this screen only: screen sharing, recording and screenshots see the screen without it.
+        // A layered window takes this only once its attributes are set. Needs Windows 10 2004 or later; on older
+        // versions the call fails and the overlay can still be captured.
+        DWORD affinity = 0;
+        if (GetWindowDisplayAffinity(wnd, &affinity) && affinity != 0x00000011)
+            SetWindowDisplayAffinity(wnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
         ShowWindow(wnd, SW_SHOWNA);
     }
 }
