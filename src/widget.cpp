@@ -708,6 +708,32 @@ void RepositionAll() {
     }
 }
 
+// The tooltip opens by the cursor, which puts it partly over the taskbar. Other apps' widgets that make room for
+// small windows on the bar then take it for a widget and step aside, so the whole row jumps while it shows. It is
+// kept clear of the bar instead: above it, or below it when the bar is at the top of the screen.
+LRESULT CALLBACK TipSubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    if (msg == WM_WINDOWPOSCHANGING) {
+        auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+        auto* b = reinterpret_cast<BarInstance*>(ref);
+        RECT bar{};
+        if (b && b->taskbar && !(pos->flags & SWP_NOMOVE) && dock_host::BarRect(b->taskbar, &bar)) {
+            RECT now{};
+            GetWindowRect(h, &now);
+            const int height = (pos->flags & SWP_NOSIZE) ? now.bottom - now.top : pos->cy;
+            if (pos->y < bar.bottom && pos->y + height > bar.top) {
+                MONITORINFO mi{ sizeof(mi) };
+                GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mi);
+                const int gap = MulDiv(4, DpiFor(b->taskbar), 96);
+                const bool roomAbove = bar.top - mi.rcMonitor.top >= height + gap;
+                pos->y = roomAbove ? bar.top - height - gap : bar.bottom + gap;
+            }
+        }
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(h, TipSubclassProc, 1);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* b = reinterpret_cast<BarInstance*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (msg == taskbar_order::ReflowMsg()) {
@@ -890,6 +916,7 @@ std::unique_ptr<BarInstance> CreateBar(HWND taskbar, bool isPrimary) {
                              0, 0, 0, 0, g_notify, nullptr, g_inst, nullptr);
     if (b->tip) {
         ApplyTipTheme(b->tip);
+        SetWindowSubclass(b->tip, TipSubclassProc, 1, reinterpret_cast<DWORD_PTR>(b.get()));
         b->tipText = BuildTooltipForIndex(-1);
         TTTOOLINFOW ti{ sizeof(ti) };
         ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
